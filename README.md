@@ -4,6 +4,20 @@ GPU-accelerated 32-bit scene-linear panorama & HDRI stitching studio written in 
 
 Built for VFX HDRIs (16K 32-bit EXR / Radiance HDR) and ultra-high-resolution 360° backplates (up to 30K×15K 16-bit TIFF) directly from camera RAW/DNG or bracketed exposures.
 
+![Rust'o'rama Studio GUI — 6×10MP Panorama Stitch with Cyan Min-Cut Seams & GPU Tonemapping](docs/images/studio_gui.png)
+
+---
+
+## Stitched Output Examples
+
+| Gothic Cathedral Interior (3 frames · `2.98 px RMS`) |
+|---|
+| ![Cathedral Panorama](docs/images/example_cathedral.png) |
+
+| Budapest 6-Panel Map (`2.73 px RMS`) | High-Detail Planar Text (`2.10 px RMS`) |
+|---|---|
+| ![Budapest 6-Panel Stitch](docs/images/example_budapest.png) | ![Newspaper 4-Panel Stitch](docs/images/example_newspaper.png) |
+
 ---
 
 ## Key Features

@@ -2,6 +2,7 @@
 /test_data
 *.exr
 *.png
+!docs/images/*.png
 *.jpg
 *.jpeg
 *.tif
