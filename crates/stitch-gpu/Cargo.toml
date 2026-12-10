@@ -1,0 +1,14 @@
+[package]
+name = "stitch-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+pollster.workspace = true
+stitch-core = { path = "../stitch-core" }
+thiserror.workspace = true
+wgpu.workspace = true

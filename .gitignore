@@ -1,0 +1,9 @@
+/target
+/test_data
+*.exr
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.hdr

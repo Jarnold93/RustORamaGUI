@@ -1,0 +1,65 @@
+# Rust'o'rama
+
+GPU-accelerated 32-bit scene-linear panorama & HDRI stitching studio written in 100% safe Rust (`wgpu` + `eframe`/`egui`).
+
+Built for VFX HDRIs (16K 32-bit EXR / Radiance HDR) and ultra-high-resolution 360° backplates (up to 30K×15K 16-bit TIFF) directly from camera RAW/DNG or bracketed exposures.
+
+---
+
+## Key Features
+
+- **Full 32-Bit Scene-Linear HDR Pipeline:** Native RAW/DNG demosaicing (`rawler`), 2–N exposure-bracket HDR merging (or Mertens exposure fusion), Brown & Lowe photometric exposure/white-balance/vignetting compensation, and bright-source sun-disk pinning to prevent Laplacian ringing halos.
+- **Pure-Rust Alignment & Calibration:** 5-octave DoG/RootSIFT feature extraction, multi-FOV 2-point Spherical RANSAC, MST pose graph initialization, two-stage Sparse Schur-Complement Levenberg-Marquardt Bundle Adjustment (`faer` + `nalgebra`) with Brown-Conrady radial distortion (`a, b, c`) and EXIF focal-length bounds, plus automatic tripod horizon leveling.
+- **GPU Compute Tiled Renderer (`wgpu`):** Out-of-core tiled inverse spherical warping, Boykov-Kolmogorov ±180° wrap-around optimal seam finding, multi-band Laplacian pyramid HDR blending, runtime GPU capability probing, and VRAM-cached WGSL viewport tonemapping (`Linear` / `ACEScg` / `Rec.2020` → `sRGB` / `Display P3` / `Linear` / `ACES Filmic` / `Reinhard`).
+- **Interactive Studio GUI (`rustorama-gui`):**
+  - Adaptive viewport resolution (2K → 4K → 8K on zoom) + interactive **360° Look** spherical viewer
+  - **Live HDR Pixel Inspector** (Linear RGB + EV stops) & GPU **False-Color EV / Clipping Zebra** overlays
+  - **Guided Generative Fill** (5-level coarse-to-fine Pyramid PatchMatch + boundary illumination diffusion, 360° wrap-around, Red sample / Green fill brushes & marquees)
+  - **60 FPS Clone Stamp Retouch** (partial GPU texture upload, 360° wrap-around) & **Photoshop-style Interactive Manual Crop** — all persisted in `.rustorama` project files and automatically replayed onto 16K/30K exports
+  - **Photographic RAW Sensor Denoise** (Generalized Anscombe VST + luminance-guided bilateral chroma/luma with A/B split inspector)
+  - **Nadir / Zenith Rectilinear Tripod Patcher**, **Horizon Y/P/R Straightener**, **Manual Tie-Point Editor**, and **Batch Folder Queue**
+
+---
+
+## Workspace Architecture
+
+| Crate | Purpose |
+|---|---|
+| `crates/stitch-core` | Sparse Schur-complement bundle adjustment, spherical RANSAC, DoG/RootSIFT, optimal seam solver, camera & post-edit models |
+| `crates/stitch-gpu` | `wgpu` inverse warp shader, multi-band Laplacian tile-pyramid blender, GPU tonemapper & capability probe |
+| `crates/stitch-io` | RAW/DNG decoding, EXIF parsing, HDR bracket merging, photographic VST denoiser, EXR/HDR/TIFF16/PSD/PNG export |
+| `crates/stitch-engine` | Session orchestration, alignment pipeline, 360° Pyramid PatchMatch, Nadir/Zenith pole patcher, tiled GPU render & post-edit replay |
+| `crates/stitch-gui` | Desktop studio UI (`eframe`/`egui`), panic-protected async worker thread, floating pro tool windows |
+| `crates/stitch-cli` | Headless CLI for automated stitching, batch processing, and project re-rendering |
+
+---
+
+## Quick Start
+
+### Prerequisites
+- Rust toolchain (Edition 2024 / `rustc 1.85+`)
+- Vulkan, DirectX 12, or Metal compatible GPU
+
+### Build & Run the Studio GUI
+```bash
+cargo run --release -p stitch-gui
+```
+
+### Run Headless CLI
+```bash
+cargo run --release -p stitch-cli -- stitch path/to/frames/*.dng \
+  --projection equirectangular --width 16384 --height 8192 \
+  --crop --exposure-comp --optimize-distortion \
+  --out-exr panorama_16k.exr --out-png preview.png
+```
+
+### Run Tests
+```bash
+cargo test --workspace
+```
+
+---
+
+## License
+
+Licensed under the [Mozilla Public License 2.0 (MPL-2.0)](LICENSE).

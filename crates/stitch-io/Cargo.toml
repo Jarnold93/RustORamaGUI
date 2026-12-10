@@ -1,0 +1,15 @@
+[package]
+name = "stitch-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+exr.workspace = true
+image.workspace = true
+kamadak-exif.workspace = true
+rawler.workspace = true
+rayon.workspace = true
+stitch-core = { path = "../stitch-core" }
+thiserror.workspace = true

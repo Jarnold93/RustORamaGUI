@@ -1,0 +1,21 @@
+[package]
+name = "stitch-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustorama-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+eframe = "0.31"
+image.workspace = true
+rayon.workspace = true
+rfd = "0.15"
+serde_json.workspace = true
+stitch-core = { path = "../stitch-core" }
+stitch-engine = { path = "../stitch-engine" }
+stitch-gpu = { path = "../stitch-gpu" }
+stitch-io = { path = "../stitch-io" }
