@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 exr.workspace = true
+heic-native = { path = "../heic-native" }
 image.workspace = true
 kamadak-exif.workspace = true
 rawler.workspace = true

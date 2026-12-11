@@ -459,6 +459,27 @@ pub fn load_linear_image(path: &Path) -> Result<LinearImage> {
         return load_raw_linear(path);
     }
 
+    if heic_native::is_heic_extension(&ext) {
+        let decoded = heic_native::decode_heic_file(path)?;
+        let pixels: Vec<[f32; 4]> = decoded
+            .rgba8
+            .par_chunks_exact(4)
+            .map(|c| {
+                [
+                    srgb_to_linear(c[0] as f32 / 255.0),
+                    srgb_to_linear(c[1] as f32 / 255.0),
+                    srgb_to_linear(c[2] as f32 / 255.0),
+                    1.0,
+                ]
+            })
+            .collect();
+        return Ok(LinearImage {
+            width: decoded.width,
+            height: decoded.height,
+            pixels,
+        });
+    }
+
     let meta = read_exif(path);
     let dyn_img = image::open(path).with_context(|| format!("Failed to load {}", path.display()))?;
     let oriented = apply_exif_orientation(dyn_img, meta.orientation);

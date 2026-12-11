@@ -22,7 +22,7 @@ Built for VFX HDRIs (16K 32-bit EXR / Radiance HDR) and ultra-high-resolution 36
 
 ## Key Features
 
-- **Full 32-Bit Scene-Linear HDR Pipeline:** Native RAW/DNG demosaicing (`rawler`), 2–N exposure-bracket HDR merging (or Mertens exposure fusion), Brown & Lowe photometric exposure/white-balance/vignetting compensation, and bright-source sun-disk pinning to prevent Laplacian ringing halos.
+- **Full 32-Bit Scene-Linear HDR Pipeline:** Native RAW/DNG demosaicing (`rawler`), iPhone `.heic`/`.heif` decoding (`heic-native`, zero C++ deps), 2–N exposure-bracket HDR merging (or Mertens exposure fusion), Brown & Lowe photometric exposure/white-balance/vignetting compensation, and bright-source sun-disk pinning to prevent Laplacian ringing halos.
 - **Pure-Rust Alignment & Calibration:** 5-octave DoG/RootSIFT feature extraction, multi-FOV 2-point Spherical RANSAC, MST pose graph initialization, two-stage Sparse Schur-Complement Levenberg-Marquardt Bundle Adjustment (`faer` + `nalgebra`) with Brown-Conrady radial distortion (`a, b, c`) and EXIF focal-length bounds, plus automatic tripod horizon leveling.
 - **GPU Compute Tiled Renderer (`wgpu`):** Out-of-core tiled inverse spherical warping, Boykov-Kolmogorov ±180° wrap-around optimal seam finding, multi-band Laplacian pyramid HDR blending, runtime GPU capability probing, and VRAM-cached WGSL viewport tonemapping (`Linear` / `ACEScg` / `Rec.2020` → `sRGB` / `Display P3` / `Linear` / `ACES Filmic` / `Reinhard`).
 - **Interactive Studio GUI (`rustorama-gui`):**
@@ -39,6 +39,7 @@ Built for VFX HDRIs (16K 32-bit EXR / Radiance HDR) and ultra-high-resolution 36
 
 | Crate | Purpose |
 |---|---|
+| `crates/heic-native` | Zero-C++, `#![forbid(unsafe_code)]` native OS HEIC/HEIF decoder (WinRT `BitmapDecoder` on Windows, `ImageIO`/`sips` on macOS, `heif-convert`/`ffmpeg` on Linux) |
 | `crates/stitch-core` | Sparse Schur-complement bundle adjustment, spherical RANSAC, DoG/RootSIFT, optimal seam solver, camera & post-edit models |
 | `crates/stitch-gpu` | `wgpu` inverse warp shader, multi-band Laplacian tile-pyramid blender, GPU tonemapper & capability probe |
 | `crates/stitch-io` | RAW/DNG decoding, EXIF parsing, HDR bracket merging, photographic VST denoiser, EXR/HDR/TIFF16/PSD/PNG export |

@@ -81,7 +81,7 @@ fn lens_projection_label(p: LensProjection) -> &'static str {
 }
 
 const IMAGE_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "tif", "tiff", "exr", "hdr", "webp",
+    "jpg", "jpeg", "png", "tif", "tiff", "exr", "hdr", "webp", "heic", "heif", "hif",
     "dng", "arw", "cr2", "cr3", "nef", "raf", "orf", "rw2", "pef", "srw",
 ];
 
@@ -1202,7 +1202,7 @@ impl RustORamaApp {
                             .add_filter("All Supported Images & RAW", IMAGE_EXTENSIONS)
                             .add_filter("DNG / Camera RAW", &["dng", "arw", "cr2", "cr3", "nef", "raf", "orf", "rw2", "pef", "srw"])
                             .add_filter("HDR / EXR", &["exr", "hdr"])
-                            .add_filter("Standard Images", &["jpg", "jpeg", "png", "tif", "tiff", "webp"])
+                            .add_filter("Standard & iPhone Images", &["jpg", "jpeg", "png", "tif", "tiff", "webp", "heic", "heif", "hif"])
                             .pick_files()
                     {
                         self.load_images(files, true);

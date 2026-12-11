@@ -1027,7 +1027,7 @@ impl WorkerHandle {
                                         .map(|ext| {
                                             matches!(
                                                 ext.to_ascii_lowercase().as_str(),
-                                                "dng" | "jpg" | "jpeg" | "png" | "tif" | "tiff" | "exr" | "hdr"
+                                                "dng" | "jpg" | "jpeg" | "png" | "tif" | "tiff" | "exr" | "hdr" | "heic" | "heif" | "hif"
                                             )
                                         })
                                         .unwrap_or(false)

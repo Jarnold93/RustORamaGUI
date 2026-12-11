@@ -1,0 +1,23 @@
+[package]
+name = "heic-native"
+description = "Zero-C++ native OS HEIC/HEIF image decoder (WinRT BitmapDecoder on Windows, ImageIO/sips on macOS, heif-convert/ffmpeg fallback on Linux)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Storage",
+    "Storage_Streams",
+    "Graphics_Imaging",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+image.workspace = true
+
+[dev-dependencies]
+image.workspace = true
