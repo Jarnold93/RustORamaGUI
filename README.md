@@ -4,9 +4,9 @@ GPU-accelerated 32-bit scene-linear panorama & HDRI stitching studio written in 
 
 Built for VFX HDRIs (16K 32-bit EXR / Radiance HDR), ultra-high-resolution 360° backplates (up to 30K×15K 16-bit TIFF), and 32-bit scene-linear **Focus Stacking** directly from camera RAW/DNG/CR3 or bracketed exposures.
 
-> **Watch the Full Feature Showreel (24 fps MP4):** [Rust'o'rama v0.5 Showreel — Panorama, 32-Bit HDRI, VFX 3D Lookdev & Focus Stacking Studio](https://github.com/Jarnold93/RustORamaGUI/releases/download/v0.5.1/rustorama_showreel.mp4)
+[![Rust'o'rama v0.5 Feature Showreel — Click to Watch Full 24fps HD Video](docs/images/showreel_preview.gif)](https://github.com/Jarnold93/RustORamaGUI/releases/download/v0.5.1/rustorama_showreel.mp4)
 
-![Rust'o'rama Studio GUI — 6×10MP Panorama Stitch with Cyan Min-Cut Seams & GPU Tonemapping](docs/images/studio_gui.png)
+*Click the preview above to watch the full 1m 39s 24fps HD Showreel (Panorama · 32-Bit HDRI · VFX 3D Lookdev · Focus Stacking Studio).*
 
 ---
 
