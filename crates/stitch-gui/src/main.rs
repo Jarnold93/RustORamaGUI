@@ -4,6 +4,7 @@
 
 mod theme;
 mod modals;
+mod vfx_ui;
 mod worker;
 
 use eframe::egui::{
@@ -251,6 +252,18 @@ struct RustORamaApp {
     // Batch Folder Queue
     batch_folders: Vec<PathBuf>,
 
+    // Simple vs VFX Studio Mode (top-left toggle)
+    vfx_mode: bool,
+    vfx_sun_analysis: Option<stitch_engine::vfx::SunAnalysis>,
+    vfx_sun_target_ev: f32,
+    vfx_sensor: stitch_engine::vfx::CinemaSensor,
+    vfx_focal_mm: f32,
+    vfx_aspect: f32,
+    lookdev_open: bool,
+    lookdev_yaw_rad: f32,
+    lookdev_tex: Option<TextureHandle>,
+    lookdev_dirty: bool,
+
     // Brush-guided Generative Fill (Red = Sample, Green = Fill) & Clone Stamp Retouch
     brush_tool: ViewportBrushTool,
     mask_shape: MaskShapeTool,
@@ -446,6 +459,16 @@ impl RustORamaApp {
             cp_pending_a: None,
             cp_pairs: Vec::new(),
             batch_folders: Vec::new(),
+            vfx_mode: false,
+            vfx_sun_analysis: None,
+            vfx_sun_target_ev: 11.0,
+            vfx_sensor: stitch_engine::vfx::CinemaSensor::ArriAlexa35,
+            vfx_focal_mm: 35.0,
+            vfx_aspect: 2.39,
+            lookdev_open: false,
+            lookdev_yaw_rad: 0.0,
+            lookdev_tex: None,
+            lookdev_dirty: true,
             brush_tool: ViewportBrushTool::None,
             mask_shape: MaskShapeTool::Brush,
             brush_radius_px: 36.0,
@@ -1075,6 +1098,7 @@ impl RustORamaApp {
         );
         self.preview_rgba8_cache = rgba;
         self.look360_dirty = true;
+        self.lookdev_dirty = true;
         self.preview_texture = Some(ctx.load_texture("rustorama_preview", cimg, TextureOptions::LINEAR));
     }
 
@@ -1232,6 +1256,54 @@ impl RustORamaApp {
                         });
                         let _ = self.worker.tx.send(WorkerCmd::SaveProject { path: p });
                     }
+
+                    ui.add_space(6.0);
+                    // Top-left Simple | VFX Studio Mode segmented toggle
+                    Frame::new()
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(3, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let simple_btn = egui::Button::new(
+                                    RichText::new("Simple").size(11.5).color(if !self.vfx_mode {
+                                        Color32::WHITE
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                                )
+                                .fill(if !self.vfx_mode { BG_ELEVATED } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(4));
+                                if ui
+                                    .add(simple_btn)
+                                    .on_hover_text("Simple Mode: clean, uncluttered panorama & HDRI interface.")
+                                    .clicked()
+                                {
+                                    self.vfx_mode = false;
+                                }
+                                let vfx_btn = egui::Button::new(
+                                    RichText::new("VFX").size(11.5).strong().color(if self.vfx_mode {
+                                        Color32::from_rgb(16, 20, 26)
+                                    } else {
+                                        ACCENT_CYAN
+                                    }),
+                                )
+                                .fill(if self.vfx_mode { ACCENT_CYAN } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(4));
+                                if ui
+                                    .add(vfx_btn)
+                                    .on_hover_text("VFX Mode: unlocks 3D Lookdev IBL Spheres, Sun Reconstruction, Cinema Backplate Extractor, and USD/Blender Rig Export.")
+                                    .clicked()
+                                {
+                                    self.vfx_mode = true;
+                                    self.lookdev_dirty = true;
+                                }
+                            });
+                        });
 
                     // Right: Export CTA
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2225,6 +2297,8 @@ impl RustORamaApp {
                             }
                         });
                     });
+
+                    self.ui_vfx_sun_card(ui);
                     }
 
                     // --------------------------------------------------------
@@ -2469,6 +2543,8 @@ impl RustORamaApp {
                             }
                         }
                     });
+
+                    self.ui_vfx_render_cards(ui);
                     }
 
                     // Always show status & any warnings/errors clearly on every tab
@@ -3709,7 +3785,7 @@ impl RustORamaApp {
                 }
 
                 // Floating bottom-center viewport control pill bar
-                let pill_w = 1090.0_f32.min(avail.width() - 16.0);
+                let pill_w = (if self.vfx_mode { 1175.0_f32 } else { 1090.0_f32 }).min(avail.width() - 16.0);
                 let pill_rect = Rect::from_center_size(
                     Pos2::new(avail.center().x, avail.bottom() - 32.0),
                     Vec2::new(pill_w, 40.0),
@@ -3924,6 +4000,31 @@ impl RustORamaApp {
                                     if self.hdr_overlay_mode != prev_ov {
                                         self.preview_dirty_tonemap = true;
                                     }
+
+                                    if self.vfx_mode {
+                                        ui.label(RichText::new("|").color(BORDER_SLATE));
+                                        let ld_btn = egui::Button::new(
+                                            RichText::new("Lookdev")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(if self.lookdev_open {
+                                                    Color32::from_rgb(16, 20, 26)
+                                                } else {
+                                                    ACCENT_CYAN
+                                                }),
+                                        )
+                                        .fill(if self.lookdev_open { ACCENT_CYAN } else { BG_ELEVATED })
+                                        .stroke(Stroke::new(1.0_f32, ACCENT_CYAN))
+                                        .corner_radius(CornerRadius::same(5));
+                                        if ui
+                                            .add_enabled(self.preview_linear.is_some(), ld_btn)
+                                            .on_hover_text("Toggle live 3D VFX Lookdev Spheres (Chrome, 18% Matte Gray, Brushed Metal) lit by your 32-bit HDRI.")
+                                            .clicked()
+                                        {
+                                            self.lookdev_open = !self.lookdev_open;
+                                            self.lookdev_dirty = true;
+                                        }
+                                    }
                                 });
                             });
                     });
@@ -3954,6 +4055,7 @@ impl eframe::App for RustORamaApp {
         self.ui_fullres_inspector_window(ctx);
         self.ui_pole_patch_window(ctx);
         self.ui_control_point_window(ctx);
+        self.ui_lookdev_window(ctx);
 
         // Automated framebuffer screenshot capture once preview is rendered
         if let Some(ref out_path) = self.screenshot_path.clone() {

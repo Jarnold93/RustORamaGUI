@@ -32,6 +32,7 @@ Built for VFX HDRIs (16K 32-bit EXR / Radiance HDR) and ultra-high-resolution 36
   - **60 FPS Clone Stamp Retouch** (partial GPU texture upload, 360° wrap-around) & **Photoshop-style Interactive Manual Crop** — all persisted in `.rustorama` project files and automatically replayed onto 16K/30K exports
   - **Photographic RAW Sensor Denoise** (Generalized Anscombe VST + luminance-guided bilateral chroma/luma with A/B split inspector)
   - **Nadir / Zenith Rectilinear Tripod Patcher**, **Horizon Y/P/R Straightener**, **Manual Tie-Point Editor**, and **Batch Folder Queue**
+  - **Simple | VFX Workspace Toggle:** Keeps the default UI clean and uncluttered, while flipping to **VFX Mode** unlocks live **3D Lookdev IBL Spheres** (Chrome Mirror, 18% Matte Gray Diffuse, Brushed Metal), **Clipped Sun-Disk Reconstruction & Auto Sun Centering**, **Virtual Cinema Camera Backplate Extraction** (Full Frame / ARRI Alexa 35 / RED V-Raptor), and **USD (`.usda`) / Blender (`.py`) DomeLight Rig Export**
 
 ---
 

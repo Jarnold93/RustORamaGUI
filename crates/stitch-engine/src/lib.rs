@@ -1,6 +1,7 @@
 //! Unified Carbon GPU Panorama & 32-bit HDRI Stitching Engine.
 //! Shared by both `stitch-cli` and `stitch-gui`.
 
+pub mod vfx;
 pub mod webview;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -2703,7 +2704,7 @@ pub fn reinject_pole_patch(
     }
 }
 
-fn sample_bilinear_wrap_x(img: &LinearImage, fx: f32, fy: f32) -> [f32; 4] {
+pub(crate) fn sample_bilinear_wrap_x(img: &LinearImage, fx: f32, fy: f32) -> [f32; 4] {
     let w = img.width as i32;
     let h = img.height as i32;
     let x0 = fx.floor() as i32;
