@@ -4773,14 +4773,16 @@ impl eframe::App for RustORamaApp {
             }
         }
 
-        // Automated smooth 24fps Focus Stacking demo video recorder (`--record-focus-demo <out_dir>`)
-        // Captures 624 live frames (~26.0s at 24 fps):
-        //   0..144  (0.0..6.0s):  Sweep through 5 focus-bracketed source frames (Near -> Mid -> Far)
-        //   144..288 (6.0..12.0s): Live Focus Stack fusion + Before/After comparison vs single mid-plane shot
-        //   288..480 (12.0..20.0s): Silky 24fps 2.35x zoom & pan across Near -> Mid -> Far edge-to-edge sharpness
-        //   480..624 (20.0..26.0s): Color-coded Focus Depth Map reveal & final 32-bit linear fused hold
+        // Automated smooth 24fps Focus Stacking step-by-step tutorial recorder (`--record-focus-demo <out_dir>`)
+        // Captures 720 live frames (30.0s at 24 fps):
+        //   0..60    (0.0..2.5s):  Step 1 — Start in Simple pano mode, then switch top-right toggle to Focus mode
+        //   60..216  (2.5..9.0s):  Step 2 — Sweep through all loaded real macro focus-bracketed source frames
+        //   216..312 (9.0..13.0s): Step 3 — Choose Merge Method (Pyramid/Hybrid/Weighted/DepthMap) & settings
+        //   312..444 (13.0..18.5s): Step 4 — Run Focus Stack live + Before/After comparison vs single frame
+        //   444..600 (18.5..25.0s): Step 5 — Silky 24fps 2.35x zoom & pan across Near -> Mid -> Far detail
+        //   600..720 (25.0..30.0s): Step 6 — Focus Depth Map + Alignment QA & 1-click PNG/TIFF/EXR Export
         if let Some(ref out_dir) = self.record_focus_demo_dir.clone() {
-            const FOCUS_TOTAL_FRAMES: usize = 624;
+            const FOCUS_TOTAL_FRAMES: usize = 720;
             let captured = ctx.input(|i| {
                 i.events.iter().find_map(|e| {
                     if let egui::Event::Screenshot { image, .. } = e {
@@ -4811,14 +4813,20 @@ impl eframe::App for RustORamaApp {
                     t * t * (3.0 - 2.0 * t)
                 };
                 let f = self.record_frame_idx;
-                self.active_tab = WorkspaceTab::Ingest;
                 self.vfx_mode = false;
                 self.show_seams = false;
 
-                if f < 144 {
-                    // Sweep through the 5 focus-bracketed source shots (29 frames each)
+                if f < 60 {
+                    // Step 1: Start in Simple mode (f < 28), then click over to Focus mode!
+                    self.focus_mode = f >= 28;
+                    if f == 1 {
+                        self.selected_frame = Some(0);
+                    }
+                } else if f < 216 {
+                    // Step 2: Sweep through all focus-bracketed source shots
+                    self.focus_mode = true;
                     let n_src = self.focus_demo_sources.len().max(1);
-                    let idx = ((f * n_src) / 144).min(n_src - 1);
+                    let idx = (((f - 60) * n_src) / 156).min(n_src - 1);
                     if self.selected_frame != Some(idx) {
                         self.selected_frame = Some(idx);
                         if let Some(src) = self.focus_demo_sources.get(idx) {
@@ -4827,16 +4835,31 @@ impl eframe::App for RustORamaApp {
                             self.preview_dirty_tonemap = true;
                         }
                         self.status_msg = format!(
-                            "Source Focus Plane {}/{n_src} — shallow depth of field",
+                            "Source Focus Plane {}/{n_src} — shallow optical depth of field",
                             idx + 1
                         );
                     }
-                } else if f < 288 {
-                    // Run focus stack fusion live on frame 144, then show Before/After comparison!
-                    if f == 144 {
-                        if let Ok(res) =
-                            stitch_io::focus_stack::merge_focus_stack_linear(&self.focus_demo_sources, |_, _| {})
-                        {
+                } else if f < 312 {
+                    // Step 3: Showcase the 4 selectable Focus Merge Methods + settings
+                    self.focus_mode = true;
+                    let m = match (f - 216) / 24 {
+                        0 => stitch_io::focus_stack::FocusMergeMethod::Pyramid,
+                        1 => stitch_io::focus_stack::FocusMergeMethod::Hybrid,
+                        2 => stitch_io::focus_stack::FocusMergeMethod::Weighted,
+                        _ => stitch_io::focus_stack::FocusMergeMethod::Pyramid,
+                    };
+                    self.focus_opts.method = m;
+                    self.status_msg = format!("Merge Method: {}", m.label());
+                } else if f < 444 {
+                    // Step 4: Run focus stack live on frame 312, then Before/After comparison!
+                    self.focus_mode = true;
+                    if f == 312 {
+                        self.focus_opts.method = stitch_io::focus_stack::FocusMergeMethod::Pyramid;
+                        if let Ok(res) = stitch_io::focus_stack::merge_focus_stack_with_options(
+                            &self.focus_demo_sources,
+                            &self.focus_opts,
+                            |_, _| {},
+                        ) {
                             let max_b = res
                                 .alignments
                                 .iter()
@@ -4844,6 +4867,8 @@ impl eframe::App for RustORamaApp {
                                 .fold(0.0_f32, f32::max);
                             self.focus_depth_map = res.depth_map;
                             self.focus_frame_count = self.focus_demo_sources.len();
+                            self.focus_alignments = res.alignments;
+                            self.focus_confidences = res.confidences;
                             self.focus_demo_merged = Some(res.image.clone());
                             self.preview_linear = Some(res.image);
                             self.preview_linear_gen = self.preview_linear_gen.wrapping_add(1);
@@ -4855,53 +4880,55 @@ impl eframe::App for RustORamaApp {
                                 self.focus_frame_count, max_b
                             );
                         }
-                    } else if f == 216 {
-                        // Brief before-flash: single middle frame (blurred foreground & background)
+                    } else if f == 378 {
+                        // Brief before-flash: single middle frame
                         if let Some(mid) = self.focus_demo_sources.get(self.focus_demo_sources.len() / 2) {
                             self.preview_linear = Some(mid.clone());
                             self.preview_linear_gen = self.preview_linear_gen.wrapping_add(1);
                             self.selected_frame = Some(self.focus_demo_sources.len() / 2);
                             self.preview_dirty_tonemap = true;
-                            self.status_msg = "Single Frame (Mid Focus Only — Near & Far Blurred)".into();
+                            self.status_msg = "Before: Single Frame (Near & Far Blurred)".into();
                         }
-                    } else if f == 252 {
+                    } else if f == 410 {
                         // Back to fused front-to-back sharp stack
                         if let Some(ref merged) = self.focus_demo_merged {
                             self.preview_linear = Some(merged.clone());
                             self.preview_linear_gen = self.preview_linear_gen.wrapping_add(1);
                             self.selected_frame = None;
                             self.preview_dirty_tonemap = true;
-                            self.status_msg = "Focus Stacked Result — Tack-Sharp Front to Back".into();
+                            self.status_msg = "After: Focus Stacked — Tack-Sharp Front to Back".into();
                         }
                     }
-                } else if f < 480 {
-                    // Silky 24fps zoom-in (1.0 -> 2.35x) & pan across Near -> Mid -> Far planes!
-                    let t = (f - 288) as f32 / 191.0;
+                } else if f < 600 {
+                    // Step 5: Silky 24fps zoom-in (1.0 -> 2.35x) & pan across Near -> Mid -> Far planes!
+                    self.focus_mode = true;
+                    let t = (f - 444) as f32 / 155.0;
                     if t < 0.18 {
                         let u = smooth(t / 0.18);
                         self.zoom = 1.0 + u * 1.35;
-                        self.pan = Vec2::new(-320.0 * u, 95.0 * u);
+                        self.pan = Vec2::new(-300.0 * u, 95.0 * u);
                     } else if t < 0.82 {
                         let u = smooth((t - 0.18) / 0.64);
                         self.zoom = 2.35;
-                        self.pan = Vec2::new(-320.0 + u * 640.0, 95.0 - u * 190.0);
+                        self.pan = Vec2::new(-300.0 + u * 600.0, 95.0 - u * 190.0);
                     } else {
                         let u = smooth((t - 0.82) / 0.18);
                         self.zoom = 2.35 - u * 1.35;
-                        self.pan = Vec2::new(320.0 * (1.0 - u), -95.0 * (1.0 - u));
+                        self.pan = Vec2::new(300.0 * (1.0 - u), -95.0 * (1.0 - u));
                     }
                 } else {
-                    // Color-coded Focus Depth Map reveal (480..568), then clean final fused result (568..624)
+                    // Step 6: Color-coded Focus Depth Map reveal (600..666), then clean final stack ready for Export (666..720)
+                    self.focus_mode = true;
                     self.zoom = 1.0;
                     self.pan = Vec2::ZERO;
-                    let want_map = f < 568;
+                    let want_map = f < 666;
                     if self.show_focus_map != want_map {
                         self.show_focus_map = want_map;
                         self.preview_dirty_tonemap = true;
                         self.status_msg = if want_map {
                             "Focus Depth Map — Cyan (Near) · Gold (Mid) · Magenta (Far)".into()
                         } else {
-                            "32-bit Scene-Linear Focus Stack Ready for EXR / TIFF / PNG Export".into()
+                            "Ready to Export: Save PNG, 16-bit TIFF, or 32-bit Linear EXR".into()
                         };
                     }
                 }
