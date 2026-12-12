@@ -232,6 +232,11 @@ struct RustORamaApp {
     denoise_luma: f32,
     denoise_chroma: f32,
 
+    // Focus Stacking (Depth-of-Field) state
+    focus_depth_map: Vec<u8>,
+    focus_frame_count: usize,
+    show_focus_map: bool,
+
     // Interactive Horizon / Yaw-Pitch-Roll Straightener
     horizon_ypr_deg: [f64; 3],
     horizon_drag_mode: bool,
@@ -318,6 +323,9 @@ struct RustORamaApp {
     screenshot_countdown: u8,
     screenshot_requested: bool,
     record_demo_dir: Option<PathBuf>,
+    record_focus_demo_dir: Option<PathBuf>,
+    focus_demo_sources: Vec<LinearImage>,
+    focus_demo_merged: Option<LinearImage>,
     record_frame_idx: usize,
     record_waiting_shot: bool,
     record_settle_ticks: u8,
@@ -377,6 +385,7 @@ impl RustORamaApp {
         startup_project: Option<PathBuf>,
         screenshot_path: Option<PathBuf>,
         record_demo_dir: Option<PathBuf>,
+        record_focus_demo_dir: Option<PathBuf>,
     ) -> Self {
         apply_carbon_theme(&cc.egui_ctx);
         let worker = WorkerHandle::spawn(cc.egui_ctx.clone());
@@ -458,6 +467,9 @@ impl RustORamaApp {
             post_edits: stitch_core::model::PostEditStack::default(),
             denoise_luma: 1.0,
             denoise_chroma: 1.45,
+            focus_depth_map: Vec::new(),
+            focus_frame_count: 0,
+            show_focus_map: false,
             horizon_ypr_deg: [0.0; 3],
             horizon_drag_mode: false,
             pole_patch_open: false,
@@ -527,6 +539,9 @@ impl RustORamaApp {
             screenshot_countdown: 4,
             screenshot_requested: false,
             record_demo_dir,
+            record_focus_demo_dir: record_focus_demo_dir.clone(),
+            focus_demo_sources: Vec::new(),
+            focus_demo_merged: None,
             record_frame_idx: 0,
             record_waiting_shot: false,
             record_settle_ticks: 2,
@@ -535,7 +550,25 @@ impl RustORamaApp {
         if let Some(proj) = startup_project {
             app.load_project(proj);
         } else if !startup_paths.is_empty() {
-            app.load_images(startup_paths, true);
+            if record_focus_demo_dir.is_some() {
+                // Pre-load source planes for silky 24 fps Focus Stack demo choreography
+                let mut imgs = Vec::new();
+                for p in &startup_paths {
+                    if let Ok(im) = stitch_io::load_linear_image(p) {
+                        imgs.push(im);
+                    }
+                }
+                if let Some(first) = imgs.first() {
+                    app.preview_linear = Some(first.clone());
+                    app.preview_linear_gen = app.preview_linear_gen.wrapping_add(1);
+                    app.preview_dirty_tonemap = true;
+                }
+                app.focus_demo_sources = imgs;
+                app.active_tab = WorkspaceTab::Ingest;
+                app.load_images(startup_paths, false);
+            } else {
+                app.load_images(startup_paths, true);
+            }
         }
 
         app
@@ -867,7 +900,7 @@ impl RustORamaApp {
                     self.focal_px = focal_px;
                     self.radial_abc = radial_abc;
                     self.solved_radial_abc = radial_abc;
-                    if self.frames.len() < 2 {
+                    if self.frames.len() < 2 || self.record_focus_demo_dir.is_some() {
                         self.busy = false;
                     }
                 }
@@ -966,6 +999,34 @@ impl RustORamaApp {
                 }
                 WorkerEvent::PostEditsLoaded { edits } => {
                     self.post_edits = edits;
+                }
+                WorkerEvent::FocusStackReady {
+                    linear,
+                    depth_map,
+                    alignments,
+                    frame_count,
+                } => {
+                    self.busy = false;
+                    self.progress = 1.0;
+                    let n = (linear.width * linear.height) as usize;
+                    let max_breath_pct = alignments
+                        .iter()
+                        .map(|(s, _, _)| (s - 1.0).abs() * 100.0)
+                        .fold(0.0_f32, f32::max);
+                    self.preview_linear = Some(linear);
+                    self.preview_linear_gen = self.preview_linear_gen.wrapping_add(1);
+                    self.preview_seam_mask.clear();
+                    self.preview_label_grid.clear();
+                    self.selected_frame = None;
+                    self.genfill_sample_mask = vec![0u8; n];
+                    self.genfill_target_mask = vec![0u8; n];
+                    self.focus_depth_map = depth_map;
+                    self.focus_frame_count = frame_count;
+                    self.show_focus_map = false;
+                    self.preview_dirty_tonemap = true;
+                    self.status_msg = format!(
+                        "Focus Stack complete ({frame_count} planes · max focus-breathing shift {max_breath_pct:.2}%)."
+                    );
                 }
                 WorkerEvent::ExportComplete { message } => {
                     self.busy = false;
@@ -1120,6 +1181,43 @@ impl RustORamaApp {
                     rgba[off + 1] = ((rgba[off + 1] as u32 * inv + 225 * a) / 100) as u8;
                     rgba[off + 2] = ((rgba[off + 2] as u32 * inv + 95 * a) / 100) as u8;
                 }
+            }
+        }
+        // Optional Focus Depth Map overlay (color-codes each pixel's winning focus plane: Cyan Near -> Gold Mid -> Magenta Far)
+        if self.show_focus_map
+            && self.focus_depth_map.len() == n_pix
+            && self.focus_frame_count >= 2
+        {
+            let denom = (self.focus_frame_count - 1) as f32;
+            for (i, &plane_idx) in self.focus_depth_map.iter().enumerate() {
+                let t = (plane_idx as f32 / denom).clamp(0.0, 1.0);
+                // 4-stop perceptual depth ramp: Cyan -> Emerald -> Gold -> Magenta
+                let (cr, cg, cb) = if t < 0.333 {
+                    let u = t * 3.0;
+                    (
+                        0.0 + u * 34.0,
+                        229.0 + u * (211.0 - 229.0),
+                        255.0 + u * (130.0 - 255.0),
+                    )
+                } else if t < 0.666 {
+                    let u = (t - 0.333) * 3.0;
+                    (
+                        34.0 + u * (250.0 - 34.0),
+                        211.0 + u * (204.0 - 211.0),
+                        130.0 + u * (21.0 - 130.0),
+                    )
+                } else {
+                    let u = (t - 0.666) * 3.0;
+                    (
+                        250.0 + u * (232.0 - 250.0),
+                        204.0 + u * (121.0 - 204.0),
+                        21.0 + u * (249.0 - 21.0),
+                    )
+                };
+                let off = i * 4;
+                rgba[off] = ((rgba[off] as f32 * 0.38) + cr * 0.62) as u8;
+                rgba[off + 1] = ((rgba[off + 1] as f32 * 0.38) + cg * 0.62) as u8;
+                rgba[off + 2] = ((rgba[off + 2] as f32 * 0.38) + cb * 0.62) as u8;
             }
         }
         let cimg = ColorImage::from_rgba_unmultiplied(
@@ -1544,6 +1642,11 @@ impl RustORamaApp {
                                                     BracketMode::ExposureFusion,
                                                     BracketMode::ExposureFusion.label(),
                                                 );
+                                                ui.selectable_value(
+                                                    &mut self.bracket_mode,
+                                                    BracketMode::FocusStack,
+                                                    BracketMode::FocusStack.label(),
+                                                );
                                             });
                                     });
                                 });
@@ -1656,6 +1759,56 @@ impl RustORamaApp {
                                     bright_start: self.bright_source_start,
                                     exposure_comp: self.exposure_comp,
                                 });
+                            }
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Focus Stacking (Depth-of-Field)")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(ACCENT_CYAN),
+                            );
+                            ui.label(
+                                RichText::new("Merge focus-bracketed shots with focus-breathing alignment & halo-free 6-level Laplacian pyramid fusion.")
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(3.0);
+                            if ui
+                                .add_enabled(
+                                    !self.busy && self.frames.len() >= 2,
+                                    egui::Button::new(
+                                        RichText::new("Focus Stack All Frames")
+                                            .strong()
+                                            .color(ACCENT_CYAN),
+                                    )
+                                    .min_size(Vec2::new(ui.available_width(), 28.0)),
+                                )
+                                .on_hover_text("Align focus-breathing magnification across all loaded frames and fuse the sharpest depth plane at every pixel in 32-bit scene-linear float.")
+                                .clicked()
+                            {
+                                self.busy = true;
+                                self.progress = 0.05;
+                                self.last_error = None;
+                                self.status_msg = "Aligning focus breathing & fusing focus stack...".into();
+                                let _ = self.worker.tx.send(WorkerCmd::RunFocusStack);
+                            }
+                            if !self.focus_depth_map.is_empty() {
+                                if ui
+                                    .checkbox(&mut self.show_focus_map, "Show Focus Depth Map")
+                                    .on_hover_text("Color-code which focus plane won at each pixel: Cyan = Near -> Gold = Mid -> Magenta = Far.")
+                                    .changed()
+                                {
+                                    self.preview_dirty_tonemap = true;
+                                }
+                                if self.show_focus_map {
+                                    ui.label(
+                                        RichText::new("Near (Cyan)  ·  Mid (Gold)  ·  Far (Magenta)")
+                                            .size(10.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
                             }
 
                             if let Some(sel) = self.selected_frame
@@ -4115,9 +4268,11 @@ impl eframe::App for RustORamaApp {
         self.ui_control_point_window(ctx);
         self.ui_lookdev_window(ctx);
 
-        // Automated multi-frame live GUI demo recorder (`--record-demo <dir>`)
+        // Automated multi-frame live GUI start-to-finish walkthrough recorder (`--record-demo <dir>`)
+        // Captures 1,440 frames @ true 24 fps = 60.0s of buttery-smooth, one-feature-at-a-time footage
+        // (uses real 6x10MP Boat Demo for stitching/editing + real CC0 32-bit 360° EXR HDRI for VFX!).
         if let Some(ref out_dir) = self.record_demo_dir.clone() {
-            const TOTAL_FRAMES: usize = 180;
+            const TOTAL_FRAMES: usize = 1440;
             let captured = ctx.input(|i| {
                 i.events.iter().find_map(|e| {
                     if let egui::Event::Screenshot { image, .. } = e {
@@ -4142,77 +4297,392 @@ impl eframe::App for RustORamaApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
-                // Advance choreography for next frame
+
+                // Smooth easing helper
+                let smooth = |x: f32| -> f32 {
+                    let t = x.clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+
                 let f = self.record_frame_idx;
-                if f < 25 {
-                    // Simple Mode: live EV scrub on stitched panorama
-                    let t = f as f32 / 24.0;
-                    self.exposure_ev = (t * std::f32::consts::TAU).sin() * 1.4;
-                    self.preview_dirty_tonemap = true;
-                } else if f < 45 {
-                    // Flip to VFX Mode + GPU False-Color EV & Clipping Zebra
-                    self.exposure_ev = 0.0;
-                    self.vfx_mode = true;
-                    self.hdr_overlay_mode = if f < 35 { 1 } else { 2 };
-                    self.preview_dirty_tonemap = true;
-                } else if f < 65 {
-                    // 360° Look spherical viewer panning smoothly
-                    self.hdr_overlay_mode = 0;
-                    self.preview_dirty_tonemap = true;
-                    self.look360_mode = true;
-                    let t = (f - 45) as f32 / 20.0;
-                    self.look360_yaw = -0.9 + t * 1.8;
-                    self.look360_pitch = (t * std::f32::consts::PI).sin() * 0.12;
-                    self.look360_dirty = true;
-                } else if f < 110 {
-                    // VFX Tab: 3D PBR Stage — Torus Knot orbit + Roughness & Metalness sweep
+                if f < 96 {
+                    // Ch 1 (0..4.0s): Step 1 — Ingest tab (Bracketing, Lens, RAW Denoise, Filmstrip)
+                    self.active_tab = WorkspaceTab::Ingest;
+                    self.vfx_mode = false;
+                    self.show_seams = false;
+                    if f == 1 {
+                        self.preview_dirty_tonemap = true;
+                    }
+                } else if f < 216 {
+                    // Ch 2 (4.0..9.0s): Full-Res Source Frame Inspector (silky 24fps zoom & EV scrub)
+                    if f == 96 {
+                        let _ = self.worker.tx.send(WorkerCmd::LoadFullResFrame { view_idx: 2 });
+                    }
+                    let t = (f - 96) as f32 / 119.0;
+                    self.inspect_zoom = 1.0 + 1.5 * (smooth(t) * std::f32::consts::PI).sin();
+                    self.inspect_ev = (t * std::f32::consts::TAU).sin() * 0.85;
+                    self.inspect_dirty = true;
+                } else if f < 312 {
+                    // Ch 3 (9.0..13.0s): Step 2 — Auto-Align, Bundle Adjustment & Horizon Crosshair
+                    self.inspect_open = false;
+                    self.active_tab = WorkspaceTab::Align;
+                    self.horizon_drag_mode = f >= 252;
+                } else if f < 408 {
+                    // Ch 4 (13.0..17.0s): Click-to-highlight individual source frames on canvas
+                    self.horizon_drag_mode = false;
+                    self.active_tab = WorkspaceTab::Seams;
+                    self.show_seams = true;
+                    let sel = match (f - 312) / 32 {
+                        0 => Some(0),
+                        1 => Some(2),
+                        _ => Some(4),
+                    };
+                    if self.selected_frame != sel {
+                        self.selected_frame = sel;
+                        self.preview_dirty_tonemap = true;
+                    }
+                } else if f < 528 {
+                    // Ch 5 (17.0..22.0s): Step 3 — Blend: Live 24fps GPU 32-bit EV scrub & Gamut switch
+                    if self.selected_frame.is_some() {
+                        self.selected_frame = None;
+                        self.preview_dirty_tonemap = true;
+                    }
+                    if f < 480 {
+                        let t = (f - 408) as f32 / 72.0;
+                        self.exposure_ev = (t * std::f32::consts::TAU).sin() * 1.45;
+                        self.preview_dirty_tonemap = true;
+                    } else {
+                        self.exposure_ev = 0.0;
+                        let mode = match (f - 480) / 16 {
+                            0 => ToneMapMode::LinearClamp,
+                            1 => ToneMapMode::AcesFilmic,
+                            _ => ToneMapMode::Srgb,
+                        };
+                        if self.tonemap != mode {
+                            self.tonemap = mode;
+                            self.preview_dirty_tonemap = true;
+                        }
+                    }
+                } else if f < 636 {
+                    // Ch 6 (22.0..26.5s): Interactive Manual Crop (buttery 24fps handle drag)
+                    self.tonemap = ToneMapMode::Srgb;
+                    self.crop_fill_mode = CropFillMode::Manual;
+                    let t = (f - 528) as f32 / 107.0;
+                    let inset = 0.03 + 0.14 * (smooth(t) * std::f32::consts::PI).sin();
+                    self.manual_crop_uv = [inset, inset * 0.72, 1.0 - inset, 1.0 - inset * 0.72];
+                } else if f < 804 {
+                    // Ch 7 (26.5..33.5s): Guided Generative Fill — smooth brush paint + REAL live result!
+                    self.crop_fill_mode = CropFillMode::AutoCrop;
+                    self.manual_crop_uv = [0.0, 0.0, 1.0, 1.0];
+                    if f < 684 {
+                        self.brush_tool = ViewportBrushTool::GenFillSample;
+                        if let Some(ref lin) = self.preview_linear {
+                            let w = lin.width as usize;
+                            let h = lin.height as usize;
+                            if self.genfill_sample_mask.len() == w * h && self.genfill_target_mask.len() == w * h {
+                                if f == 636 {
+                                    self.genfill_sample_mask.fill(0);
+                                    self.genfill_target_mask.fill(0);
+                                }
+                                // Smooth circular Red sample dab gliding across blue sky
+                                let t = (f - 636) as f32 / 47.0;
+                                let cx = (0.18 + 0.56 * smooth(t)) * w as f32;
+                                let cy = 0.22 * h as f32;
+                                let r = (h as f32 * 0.075).max(12.0);
+                                let y0 = (cy - r).max(0.0) as usize;
+                                let y1 = (cy + r).min((h - 1) as f32) as usize;
+                                let x0 = (cx - r).max(0.0) as usize;
+                                let x1 = (cx + r).min((w - 1) as f32) as usize;
+                                for py in y0..=y1 {
+                                    for px in x0..=x1 {
+                                        if ((px as f32 - cx).hypot(py as f32 - cy)) <= r {
+                                            self.genfill_sample_mask[py * w + px] = 220;
+                                        }
+                                    }
+                                }
+                                self.preview_dirty_tonemap = true;
+                            }
+                        }
+                    } else if f < 732 {
+                        self.brush_tool = ViewportBrushTool::GenFillTarget;
+                        if let Some(ref lin) = self.preview_linear {
+                            let w = lin.width as usize;
+                            let h = lin.height as usize;
+                            if self.genfill_target_mask.len() == w * h {
+                                // Smooth circular Green fill dab gliding across top black sky margin
+                                let t = (f - 684) as f32 / 47.0;
+                                let cx = (0.18 + 0.56 * smooth(t)) * w as f32;
+                                let cy = 0.065 * h as f32;
+                                let r = (h as f32 * 0.065).max(10.0);
+                                let y0 = (cy - r).max(0.0) as usize;
+                                let y1 = (cy + r).min((h - 1) as f32) as usize;
+                                let x0 = (cx - r).max(0.0) as usize;
+                                let x1 = (cx + r).min((w - 1) as f32) as usize;
+                                for py in y0..=y1 {
+                                    for px in x0..=x1 {
+                                        if ((px as f32 - cx).hypot(py as f32 - cy)) <= r {
+                                            self.genfill_target_mask[py * w + px] = 220;
+                                        }
+                                    }
+                                }
+                                self.preview_dirty_tonemap = true;
+                            }
+                        }
+                    } else if f == 732 {
+                        // ACTUALLY RUN multi-scale Pyramid PatchMatch Gen Fill and display the real result!
+                        self.brush_tool = ViewportBrushTool::None;
+                        if let Some(ref mut lin) = self.preview_linear {
+                            stitch_engine::apply_guided_gen_fill_ex(
+                                lin,
+                                &self.genfill_sample_mask,
+                                &self.genfill_target_mask,
+                                false,
+                                None,
+                                |_, _| {},
+                            );
+                            self.preview_linear_gen = self.preview_linear_gen.wrapping_add(1);
+                        }
+                        self.genfill_sample_mask.fill(0);
+                        self.genfill_target_mask.fill(0);
+                        self.preview_dirty_tonemap = true;
+                    }
+                } else if f < 900 {
+                    // Ch 8 (33.5..37.5s): Step 4 — Render tab (16K/30K Presets & Batch Queue)
+                    self.active_tab = WorkspaceTab::Render;
+                    self.show_seams = false;
+                    if f == 804 {
+                        self.preview_dirty_tonemap = true;
+                    }
+                } else if f < 1008 {
+                    // Ch 9 (37.5..42.0s): Load REAL CC0 32-bit 360° EXR HDRI -> GPU False-Color EV & 360° Look!
+                    if f == 900 {
+                        let hdri_path = PathBuf::from(r"D:\RustORamaGUI\Carbon\test_data\polyhaven_sky_2k.exr");
+                        if let Ok(hdri) = stitch_io::load_linear_image(&hdri_path) {
+                            self.vfx_sun_analysis = Some(stitch_engine::vfx::analyze_sun_and_hdri(&hdri));
+                            let n = (hdri.width * hdri.height) as usize;
+                            self.genfill_sample_mask = vec![0u8; n];
+                            self.genfill_target_mask = vec![0u8; n];
+                            self.preview_seam_mask.clear();
+                            self.preview_label_grid.clear();
+                            self.preview_linear = Some(hdri);
+                            self.preview_linear_gen = self.preview_linear_gen.wrapping_add(1);
+                            self.exposure_ev = -1.2; // Balanced sky exposure for bright 32-bit sun HDRI
+                            self.vfx_mode = true;
+                            self.active_tab = WorkspaceTab::Seams;
+                        }
+                    }
+                    if f < 954 {
+                        self.hdr_overlay_mode = if f < 928 { 1 } else { 2 };
+                        self.preview_dirty_tonemap = true;
+                    } else {
+                        self.hdr_overlay_mode = 0;
+                        if f == 954 {
+                            self.preview_dirty_tonemap = true;
+                        }
+                        self.look360_mode = true;
+                        let t = (f - 954) as f32 / 53.0;
+                        self.look360_yaw = -1.2 + smooth(t) * 2.4;
+                        self.look360_pitch = -0.15 + (t * std::f32::consts::PI).sin() * 0.25;
+                        self.look360_dirty = true;
+                    }
+                } else if f < 1176 {
+                    // Ch 10 (42.0..49.0s): VFX Tab — Live 3D PBR Stage lit by REAL 360° 32-bit EXR HDRI!
                     self.look360_mode = false;
                     self.active_tab = WorkspaceTab::Vfx;
-                    let t = (f - 65) as f32 / 44.0;
+                    let t = (f - 1008) as f32 / 167.0;
                     self.vfx_stage_params.material_mode =
                         stitch_engine::mesh_viewer::LookdevMaterialMode::Textured;
-                    self.vfx_stage_params.cam_yaw_rad = 0.3 + t * std::f32::consts::TAU * 0.75;
-                    self.vfx_stage_params.cam_pitch_rad = 0.15 + (t * std::f32::consts::PI).sin() * 0.25;
-                    self.vfx_stage_params.roughness = 0.05 + 0.75 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
-                    self.vfx_stage_params.metalness = 0.15 + 0.80 * t;
+                    self.vfx_stage_params.cam_yaw_rad = 0.2 + t * std::f32::consts::TAU * 0.85;
+                    self.vfx_stage_params.cam_pitch_rad = 0.12 + (t * std::f32::consts::PI).sin() * 0.22;
+                    self.vfx_stage_params.roughness =
+                        0.04 + 0.78 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
+                    self.vfx_stage_params.metalness = 0.10 + 0.85 * smooth(t);
                     self.vfx_stage_dirty = true;
-                } else if f < 130 {
-                    // VFX Tab: 18% Matte Gray override orbiting
-                    let t = (f - 110) as f32 / 20.0;
-                    self.vfx_stage_params.material_mode =
-                        stitch_engine::mesh_viewer::LookdevMaterialMode::MatteGray18;
-                    self.vfx_stage_params.cam_yaw_rad += 0.09;
-                    self.vfx_stage_params.env_yaw_rad = t * std::f32::consts::PI;
-                    self.vfx_stage_dirty = true;
-                } else if f < 155 {
-                    // VFX Tab: Chrome Mirror override spinning 32-bit HDRI 360°
-                    let t = (f - 130) as f32 / 25.0;
-                    self.vfx_stage_params.material_mode =
-                        stitch_engine::mesh_viewer::LookdevMaterialMode::ChromeMirror;
-                    self.vfx_stage_params.env_yaw_rad = std::f32::consts::PI + t * std::f32::consts::TAU;
-                    self.vfx_stage_params.cam_yaw_rad += 0.05;
+                } else if f < 1320 {
+                    // Ch 11 (49.0..55.0s): VFX Material Overrides — 18% Matte Gray -> Chrome Mirror (360° HDRI spin!)
+                    if f < 1248 {
+                        let t = (f - 1176) as f32 / 71.0;
+                        self.vfx_stage_params.material_mode =
+                            stitch_engine::mesh_viewer::LookdevMaterialMode::MatteGray18;
+                        self.vfx_stage_params.cam_yaw_rad += 0.025;
+                        self.vfx_stage_params.env_yaw_rad = smooth(t) * std::f32::consts::PI;
+                    } else {
+                        let t = (f - 1248) as f32 / 71.0;
+                        self.vfx_stage_params.material_mode =
+                            stitch_engine::mesh_viewer::LookdevMaterialMode::ChromeMirror;
+                        self.vfx_stage_params.env_yaw_rad =
+                            std::f32::consts::PI + smooth(t) * std::f32::consts::TAU;
+                        self.vfx_stage_params.cam_yaw_rad += 0.018;
+                    }
                     self.vfx_stage_dirty = true;
                 } else {
-                    // VFX Tab: Lookdev Sphere + Live 3-Ball Popout spinning
-                    if f == 155 {
+                    // Ch 12 (55.0..60.0s): Lookdev Sphere + Live 3-Ball Popout + Macbeth CCM & USD/Blender Rigs
+                    if f == 1320 {
                         self.vfx_mesh_preset =
                             stitch_engine::mesh_viewer::LookdevMeshPreset::LookdevSphere;
                         self.vfx_mesh =
                             stitch_engine::mesh_viewer::LookdevMesh::procedural_sphere();
                         self.vfx_stage_params.material_mode =
-                            stitch_engine::mesh_viewer::LookdevMaterialMode::Textured;
-                        self.vfx_stage_params.roughness = 0.18;
-                        self.vfx_stage_params.metalness = 0.85;
+                            stitch_engine::mesh_viewer::LookdevMaterialMode::ChromeMirror;
                         self.lookdev_open = true;
                     }
-                    self.lookdev_yaw_rad += 0.14;
+                    self.lookdev_yaw_rad += 0.035;
                     self.lookdev_dirty = true;
-                    self.vfx_stage_params.env_yaw_rad += 0.10;
+                    self.vfx_stage_params.env_yaw_rad += 0.030;
                     self.vfx_stage_dirty = true;
                 }
-                self.record_settle_ticks = 2;
+                self.record_settle_ticks = 0;
                 ctx.request_repaint();
             } else if !self.busy && self.preview_texture.is_some() && !self.record_waiting_shot {
+                if self.record_settle_ticks == 0 {
+                    self.record_waiting_shot = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                } else {
+                    self.record_settle_ticks -= 1;
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        // Automated smooth 24fps Focus Stacking demo video recorder (`--record-focus-demo <out_dir>`)
+        // Captures 624 live frames (~26.0s at 24 fps):
+        //   0..144  (0.0..6.0s):  Sweep through 5 focus-bracketed source frames (Near -> Mid -> Far)
+        //   144..288 (6.0..12.0s): Live Focus Stack fusion + Before/After comparison vs single mid-plane shot
+        //   288..480 (12.0..20.0s): Silky 24fps 2.35x zoom & pan across Near -> Mid -> Far edge-to-edge sharpness
+        //   480..624 (20.0..26.0s): Color-coded Focus Depth Map reveal & final 32-bit linear fused hold
+        if let Some(ref out_dir) = self.record_focus_demo_dir.clone() {
+            const FOCUS_TOTAL_FRAMES: usize = 624;
+            let captured = ctx.input(|i| {
+                i.events.iter().find_map(|e| {
+                    if let egui::Event::Screenshot { image, .. } = e {
+                        Some(image.clone())
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(color_img) = captured {
+                let _ = std::fs::create_dir_all(out_dir);
+                let w = color_img.width() as u32;
+                let h = color_img.height() as u32;
+                let raw: Vec<u8> = color_img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                if let Some(rgba_img) = image::RgbaImage::from_raw(w, h, raw) {
+                    let fname = out_dir.join(format!("frame_{:04}.png", self.record_frame_idx));
+                    let _ = rgba_img.save(fname);
+                }
+                self.record_frame_idx += 1;
+                self.record_waiting_shot = false;
+                if self.record_frame_idx >= FOCUS_TOTAL_FRAMES {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+
+                let smooth = |x: f32| -> f32 {
+                    let t = x.clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                let f = self.record_frame_idx;
+                self.active_tab = WorkspaceTab::Ingest;
+                self.vfx_mode = false;
+                self.show_seams = false;
+
+                if f < 144 {
+                    // Sweep through the 5 focus-bracketed source shots (29 frames each)
+                    let n_src = self.focus_demo_sources.len().max(1);
+                    let idx = ((f * n_src) / 144).min(n_src - 1);
+                    if self.selected_frame != Some(idx) {
+                        self.selected_frame = Some(idx);
+                        if let Some(src) = self.focus_demo_sources.get(idx) {
+                            self.preview_linear = Some(src.clone());
+                            self.preview_linear_gen = self.preview_linear_gen.wrapping_add(1);
+                            self.preview_dirty_tonemap = true;
+                        }
+                        self.status_msg = format!(
+                            "Source Focus Plane {}/{n_src} — shallow depth of field",
+                            idx + 1
+                        );
+                    }
+                } else if f < 288 {
+                    // Run focus stack fusion live on frame 144, then show Before/After comparison!
+                    if f == 144 {
+                        if let Ok(res) =
+                            stitch_io::focus_stack::merge_focus_stack_linear(&self.focus_demo_sources, |_, _| {})
+                        {
+                            let max_b = res
+                                .alignments
+                                .iter()
+                                .map(|(s, _, _)| (s - 1.0).abs() * 100.0)
+                                .fold(0.0_f32, f32::max);
+                            self.focus_depth_map = res.depth_map;
+                            self.focus_frame_count = self.focus_demo_sources.len();
+                            self.focus_demo_merged = Some(res.image.clone());
+                            self.preview_linear = Some(res.image);
+                            self.preview_linear_gen = self.preview_linear_gen.wrapping_add(1);
+                            self.selected_frame = None;
+                            self.show_focus_map = false;
+                            self.preview_dirty_tonemap = true;
+                            self.status_msg = format!(
+                                "Focus Stack Fused ({} planes · max focus-breathing shift {:.2}%)",
+                                self.focus_frame_count, max_b
+                            );
+                        }
+                    } else if f == 216 {
+                        // Brief before-flash: single middle frame (blurred foreground & background)
+                        if let Some(mid) = self.focus_demo_sources.get(self.focus_demo_sources.len() / 2) {
+                            self.preview_linear = Some(mid.clone());
+                            self.preview_linear_gen = self.preview_linear_gen.wrapping_add(1);
+                            self.selected_frame = Some(self.focus_demo_sources.len() / 2);
+                            self.preview_dirty_tonemap = true;
+                            self.status_msg = "Single Frame (Mid Focus Only — Near & Far Blurred)".into();
+                        }
+                    } else if f == 252 {
+                        // Back to fused front-to-back sharp stack
+                        if let Some(ref merged) = self.focus_demo_merged {
+                            self.preview_linear = Some(merged.clone());
+                            self.preview_linear_gen = self.preview_linear_gen.wrapping_add(1);
+                            self.selected_frame = None;
+                            self.preview_dirty_tonemap = true;
+                            self.status_msg = "Focus Stacked Result — Tack-Sharp Front to Back".into();
+                        }
+                    }
+                } else if f < 480 {
+                    // Silky 24fps zoom-in (1.0 -> 2.35x) & pan across Near -> Mid -> Far planes!
+                    let t = (f - 288) as f32 / 191.0;
+                    if t < 0.18 {
+                        let u = smooth(t / 0.18);
+                        self.zoom = 1.0 + u * 1.35;
+                        self.pan = Vec2::new(-320.0 * u, 95.0 * u);
+                    } else if t < 0.82 {
+                        let u = smooth((t - 0.18) / 0.64);
+                        self.zoom = 2.35;
+                        self.pan = Vec2::new(-320.0 + u * 640.0, 95.0 - u * 190.0);
+                    } else {
+                        let u = smooth((t - 0.82) / 0.18);
+                        self.zoom = 2.35 - u * 1.35;
+                        self.pan = Vec2::new(320.0 * (1.0 - u), -95.0 * (1.0 - u));
+                    }
+                } else {
+                    // Color-coded Focus Depth Map reveal (480..568), then clean final fused result (568..624)
+                    self.zoom = 1.0;
+                    self.pan = Vec2::ZERO;
+                    let want_map = f < 568;
+                    if self.show_focus_map != want_map {
+                        self.show_focus_map = want_map;
+                        self.preview_dirty_tonemap = true;
+                        self.status_msg = if want_map {
+                            "Focus Depth Map — Cyan (Near) · Gold (Mid) · Magenta (Far)".into()
+                        } else {
+                            "32-bit Scene-Linear Focus Stack Ready for EXR / TIFF / PNG Export".into()
+                        };
+                    }
+                }
+                self.record_settle_ticks = 0;
+                ctx.request_repaint();
+            } else if !self.busy
+                && !self.frames.is_empty()
+                && self.preview_texture.is_some()
+                && !self.record_waiting_shot
+            {
                 if self.record_settle_ticks == 0 {
                     self.record_waiting_shot = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
@@ -4261,6 +4731,7 @@ fn main() -> eframe::Result<()> {
     let mut startup_project = None;
     let mut screenshot_path = None;
     let mut record_demo_dir = None;
+    let mut record_focus_demo_dir = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -4283,6 +4754,12 @@ fn main() -> eframe::Result<()> {
             "--record-demo" => {
                 if i + 1 < args.len() {
                     record_demo_dir = Some(PathBuf::from(&args[i + 1]));
+                    i += 1;
+                }
+            }
+            "--record-focus-demo" => {
+                if i + 1 < args.len() {
+                    record_focus_demo_dir = Some(PathBuf::from(&args[i + 1]));
                     i += 1;
                 }
             }
@@ -4313,6 +4790,7 @@ fn main() -> eframe::Result<()> {
                 startup_project,
                 screenshot_path,
                 record_demo_dir,
+                record_focus_demo_dir,
             )))
         }),
     )

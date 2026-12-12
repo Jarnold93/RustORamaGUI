@@ -189,6 +189,7 @@ pub enum WorkerCmd {
         output_srgb: bool,
         exposure_ev: f32,
     },
+    RunFocusStack,
     ExportFull {
         render_opts: RenderOptions,
         post_edits: PostEditStack,
@@ -247,6 +248,12 @@ pub enum WorkerEvent {
     },
     PostEditsLoaded {
         edits: PostEditStack,
+    },
+    FocusStackReady {
+        linear: LinearImage,
+        depth_map: Vec<u8>,
+        alignments: Vec<(f32, f32, f32)>,
+        frame_count: usize,
     },
     ExportComplete {
         message: String,
@@ -1120,6 +1127,53 @@ impl WorkerHandle {
                         });
                     }
 
+                    WorkerCmd::RunFocusStack => {
+                        let Some(ref s) = session else {
+                            send(WorkerEvent::Error(
+                                "Load 2 or more focus-bracketed frames first.".into(),
+                            ));
+                            continue;
+                        };
+                        if s.assets.len() < 2 {
+                            send(WorkerEvent::Error(
+                                "Focus Stacking requires at least 2 loaded frames.".into(),
+                            ));
+                            continue;
+                        }
+                        let frame_count = s.assets.len();
+                        send(WorkerEvent::Progress {
+                            fraction: 0.15,
+                            message: format!(
+                                "Aligning focus breathing & fusing {} focus planes...",
+                                frame_count
+                            ),
+                        });
+                        let frames: Vec<LinearImage> =
+                            s.assets.iter().map(|a| a.image.clone()).collect();
+                        match stitch_io::focus_stack::merge_focus_stack_linear(&frames, |p, msg| {
+                            send(WorkerEvent::Progress {
+                                fraction: 0.15 + p * 0.80,
+                                message: msg.to_string(),
+                            });
+                        }) {
+                            Ok(res) => {
+                                send(WorkerEvent::Progress {
+                                    fraction: 1.0,
+                                    message: format!(
+                                        "Focus stack fused ({} planes, focus-breathing compensated).",
+                                        frame_count
+                                    ),
+                                });
+                                send(WorkerEvent::FocusStackReady {
+                                    linear: res.image,
+                                    depth_map: res.depth_map,
+                                    alignments: res.alignments,
+                                    frame_count,
+                                });
+                            }
+                            Err(e) => send(WorkerEvent::Error(format!("Focus stack failed: {e:#}"))),
+                        }
+                    }
                     WorkerCmd::ExportFull {
                         render_opts,
                         post_edits,

@@ -2004,7 +2004,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "heic-native"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "image",
@@ -4282,7 +4282,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stitch-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4295,7 +4295,7 @@ dependencies = [
 
 [[package]]
 name = "stitch-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "faer",
@@ -4309,7 +4309,7 @@ dependencies = [
 
 [[package]]
 name = "stitch-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "image",
@@ -4325,7 +4325,7 @@ dependencies = [
 
 [[package]]
 name = "stitch-gpu"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4338,7 +4338,7 @@ dependencies = [
 
 [[package]]
 name = "stitch-gui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -4354,7 +4354,7 @@ dependencies = [
 
 [[package]]
 name = "stitch-io"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "exr",

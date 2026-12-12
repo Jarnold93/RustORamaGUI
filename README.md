@@ -29,7 +29,8 @@ Built for VFX HDRIs (16K 32-bit EXR / Radiance HDR) and ultra-high-resolution 36
   - Adaptive viewport resolution (2K → 4K → 8K on zoom) + interactive **360° Look** spherical viewer
   - **Live HDR Pixel Inspector** (Linear RGB + EV stops) & GPU **False-Color EV / Clipping Zebra** overlays
   - **Guided Generative Fill** (5-level coarse-to-fine Pyramid PatchMatch + boundary illumination diffusion, 360° wrap-around, Red sample / Green fill brushes & marquees)
-  - **60 FPS Clone Stamp Retouch** (partial GPU texture upload, 360° wrap-around) & **Photoshop-style Interactive Manual Crop** — all persisted in `.rustorama` project files and automatically replayed onto 16K/30K exports
+  - **60 FPS Clone Stamp Retouch** (partial GPU texture upload, 360° wrap-around) & **Interactive Manual Crop** — all persisted in `.rustorama` project files and automatically replayed onto 16K/30K exports
+  - **Focus Stacking (Depth-of-Field Fusion):** Aligns focus-bracketed shots with 3-level coarse-to-fine focus-breathing magnification & translation compensation, fuses front-to-back sharp detail via halo-free 6-level Laplacian pyramid blending in 32-bit linear float (standalone 1-click stack or Focus-Stacked Panorama bracket mode), and includes a color-coded **Focus Depth Map** (`Near Cyan → Mid Gold → Far Magenta`)
   - **Photographic RAW Sensor Denoise** (Generalized Anscombe VST + luminance-guided bilateral chroma/luma with A/B split inspector)
   - **Nadir / Zenith Rectilinear Tripod Patcher**, **Horizon Y/P/R Straightener**, **Manual Tie-Point Editor**, and **Batch Folder Queue**
   - **Simple | VFX Workspace Toggle & Dedicated `VFX` Tab:** Keeps the default Simple UI clean and uncluttered, while flipping to **VFX Mode** unlocks the **`VFX` Tab** with an interactive **3D PBR Model Viewer** (load textured `.OBJ` / `.GLB` models, orbit & spin your 32-bit HDRI live, switch **Textured / 18% Matte Gray / Chrome Mirror**, and scrub **Roughness / Metalness**), **Macbeth 24-Patch ColorChecker 3×3 CCM Calibration**, **Live 3-Ball Lookdev Popout**, **Clipped Sun-Disk Reconstruction & Auto Sun Centering**, **Virtual Cinema Camera Backplate Extraction** (Full Frame / ARRI Alexa 35 / RED V-Raptor), **Compact 16-bit Half-Float EXR**, and **USD (`.usda`) / Blender (`.py`) DomeLight Rig Export**
@@ -43,7 +44,7 @@ Built for VFX HDRIs (16K 32-bit EXR / Radiance HDR) and ultra-high-resolution 36
 | `crates/heic-native` | Zero-C++, `#![forbid(unsafe_code)]` native OS HEIC/HEIF decoder (WinRT `BitmapDecoder` on Windows, `ImageIO`/`sips` on macOS, `heif-convert`/`ffmpeg` on Linux) |
 | `crates/stitch-core` | Sparse Schur-complement bundle adjustment, spherical RANSAC, DoG/RootSIFT, optimal seam solver, camera & post-edit models |
 | `crates/stitch-gpu` | `wgpu` inverse warp shader, multi-band Laplacian tile-pyramid blender, GPU tonemapper & capability probe |
-| `crates/stitch-io` | RAW/DNG decoding, EXIF parsing, HDR bracket merging, photographic VST denoiser, EXR/HDR/TIFF16/PSD/PNG export |
+| `crates/stitch-io` | RAW/DNG decoding, EXIF parsing, HDR bracket merging, Focus Stacking (focus-breathing alignment + Laplacian pyramid fusion), photographic VST denoiser, EXR/HDR/TIFF16/PSD/PNG export |
 | `crates/stitch-engine` | Session orchestration, alignment pipeline, 360° Pyramid PatchMatch, Nadir/Zenith pole patcher, tiled GPU render & post-edit replay |
 | `crates/stitch-gui` | Desktop studio UI (`eframe`/`egui`), panic-protected async worker thread, floating pro tool windows |
 | `crates/stitch-cli` | Headless CLI for automated stitching, batch processing, and project re-rendering |

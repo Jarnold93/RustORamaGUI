@@ -28,8 +28,8 @@ use stitch_gpu::{
     GpuContext, InverseWarpPipeline, PyramidBlendParams, TilePyramidBlender, WarpUniformsGpu,
 };
 use stitch_io::{
-    ExifMetadata, LinearImage, estimate_focal_px, load_linear_image, merge_exposure_fusion,
-    merge_hdr_brackets, read_exif,
+    ExifMetadata, LinearImage, estimate_focal_px, focus_stack::merge_focus_stack_linear,
+    load_linear_image, merge_exposure_fusion, merge_hdr_brackets, read_exif,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,6 +37,7 @@ pub enum BracketMode {
     #[default]
     HdrLinear,
     ExposureFusion,
+    FocusStack,
 }
 
 impl BracketMode {
@@ -44,6 +45,7 @@ impl BracketMode {
         match self {
             Self::HdrLinear => "32-bit HDR Merge",
             Self::ExposureFusion => "Exposure Fusion (Mertens)",
+            Self::FocusStack => "Focus Stack (Depth-of-Field)",
         }
     }
 }
@@ -188,7 +190,8 @@ impl StitchSession {
 
         // Guard against accidentally running multi-bracket HDR merge on non-bracketed images
         // (which would merge different camera angles with identical exposure into garbled white tiles).
-        if bpv > 1 {
+        // Skip this check in FocusStack mode, where frames intentionally share identical exposure!
+        if bpv > 1 && bracket_mode != BracketMode::FocusStack {
             let mut groups_with_exif = 0usize;
             let mut bracketed_groups = 0usize;
             for group in paths.chunks(bpv) {
@@ -254,6 +257,12 @@ impl StitchSession {
 
                 let image = if group.len() == 1 {
                     load_linear_image(&group[0])?
+                } else if bracket_mode == BracketMode::FocusStack {
+                    let imgs: Vec<LinearImage> = group
+                        .iter()
+                        .map(|p| load_linear_image(p))
+                        .collect::<Result<Vec<_>>>()?;
+                    merge_focus_stack_linear(&imgs, |_, _| {})?.image
                 } else if bracket_mode == BracketMode::ExposureFusion {
                     let imgs: Vec<LinearImage> = group
                         .iter()

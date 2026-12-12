@@ -2,6 +2,7 @@
 //! 32-bit float EXR/HDR export, 16-bit TIFF, layered PSD, and ACES Filmic PNG preview export.
 
 pub mod denoise;
+pub mod focus_stack;
 pub mod psd;
 
 use anyhow::{Context, Result, ensure};
