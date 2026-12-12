@@ -31,14 +31,22 @@ enum WorkspaceTab {
     Align,
     Seams,
     Render,
+    Vfx,
 }
 
 impl WorkspaceTab {
-    const ALL: [WorkspaceTab; 4] = [
+    const SIMPLE_TABS: [WorkspaceTab; 4] = [
         WorkspaceTab::Ingest,
         WorkspaceTab::Align,
         WorkspaceTab::Seams,
         WorkspaceTab::Render,
+    ];
+    const VFX_TABS: [WorkspaceTab; 5] = [
+        WorkspaceTab::Ingest,
+        WorkspaceTab::Align,
+        WorkspaceTab::Seams,
+        WorkspaceTab::Render,
+        WorkspaceTab::Vfx,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -46,6 +54,7 @@ impl WorkspaceTab {
             Self::Align => "Align",
             Self::Seams => "Blend",
             Self::Render => "Render",
+            Self::Vfx => "VFX",
         }
     }
 }
@@ -263,6 +272,12 @@ struct RustORamaApp {
     lookdev_yaw_rad: f32,
     lookdev_tex: Option<TextureHandle>,
     lookdev_dirty: bool,
+    vfx_mesh_preset: stitch_engine::mesh_viewer::LookdevMeshPreset,
+    vfx_mesh: stitch_engine::mesh_viewer::LookdevMesh,
+    vfx_stage_params: stitch_engine::mesh_viewer::LookdevStageParams,
+    vfx_stage_tex: Option<TextureHandle>,
+    vfx_stage_dirty: bool,
+    vfx_macbeth_cal: Option<stitch_engine::vfx::MacbethCalibration>,
 
     // Brush-guided Generative Fill (Red = Sample, Green = Fill) & Clone Stamp Retouch
     brush_tool: ViewportBrushTool,
@@ -469,6 +484,12 @@ impl RustORamaApp {
             lookdev_yaw_rad: 0.0,
             lookdev_tex: None,
             lookdev_dirty: true,
+            vfx_mesh_preset: stitch_engine::mesh_viewer::LookdevMeshPreset::TorusKnot,
+            vfx_mesh: stitch_engine::mesh_viewer::LookdevMesh::procedural_torus_knot(),
+            vfx_stage_params: stitch_engine::mesh_viewer::LookdevStageParams::default(),
+            vfx_stage_tex: None,
+            vfx_stage_dirty: true,
+            vfx_macbeth_cal: None,
             brush_tool: ViewportBrushTool::None,
             mask_shape: MaskShapeTool::Brush,
             brush_radius_px: 36.0,
@@ -1099,6 +1120,7 @@ impl RustORamaApp {
         self.preview_rgba8_cache = rgba;
         self.look360_dirty = true;
         self.lookdev_dirty = true;
+        self.vfx_stage_dirty = true;
         self.preview_texture = Some(ctx.load_texture("rustorama_preview", cimg, TextureOptions::LINEAR));
     }
 
@@ -1283,6 +1305,9 @@ impl RustORamaApp {
                                     .clicked()
                                 {
                                     self.vfx_mode = false;
+                                    if self.active_tab == WorkspaceTab::Vfx {
+                                        self.active_tab = WorkspaceTab::Seams;
+                                    }
                                 }
                                 let vfx_btn = egui::Button::new(
                                     RichText::new("VFX").size(11.5).strong().color(if self.vfx_mode {
@@ -1341,11 +1366,18 @@ impl RustORamaApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            for tab in WorkspaceTab::ALL {
+                            let tabs: &[WorkspaceTab] = if self.vfx_mode {
+                                &WorkspaceTab::VFX_TABS
+                            } else {
+                                &WorkspaceTab::SIMPLE_TABS
+                            };
+                            for &tab in tabs {
                                 let active = self.active_tab == tab;
                                 let btn = egui::Button::new(
                                     RichText::new(tab.label()).size(12.5).color(if active {
-                                        Color32::WHITE
+                                        if tab == WorkspaceTab::Vfx { ACCENT_CYAN } else { Color32::WHITE }
+                                    } else if tab == WorkspaceTab::Vfx {
+                                        ACCENT_CYAN
                                     } else {
                                         TEXT_MUTED
                                     }),
@@ -1356,7 +1388,7 @@ impl RustORamaApp {
                                     Color32::TRANSPARENT
                                 })
                                 .stroke(if active {
-                                    Stroke::new(1.0_f32, BORDER_SLATE)
+                                    Stroke::new(1.0_f32, if tab == WorkspaceTab::Vfx { ACCENT_CYAN } else { BORDER_SLATE })
                                 } else {
                                     Stroke::NONE
                                 })
@@ -1364,8 +1396,9 @@ impl RustORamaApp {
                                 let tab_tip = match tab {
                                     WorkspaceTab::Ingest => "Ingest: configure HDR bracketing, lens model, denoising, and frame inclusion.",
                                     WorkspaceTab::Align => "Align: auto-align poses, level the horizon, and inspect solved camera metrics.",
-                                    WorkspaceTab::Seams => "Seams: adjust exposure/WB/vignetting blending, pyramid levels, and framing.",
+                                    WorkspaceTab::Seams => "Blend: adjust exposure/WB/vignetting blending, pyramid levels, and framing.",
                                     WorkspaceTab::Render => "Render: choose 16K/30K presets, Linear/sRGB gamut, and export formats.",
+                                    WorkspaceTab::Vfx => "VFX: load & orbit 3D .OBJ/.GLB models lit by your 32-bit HDRI, Macbeth ColorChecker calibration, sun reconstruction, cinema backplates & USD/Blender rigs.",
                                 };
                                 if ui.add(btn).on_hover_text(tab_tip).clicked() {
                                     self.active_tab = tab;
@@ -1383,6 +1416,9 @@ impl RustORamaApp {
                                         WorkspaceTab::Align | WorkspaceTab::Render => {
                                             self.show_seams = false;
                                             self.preview_dirty_tonemap = true;
+                                        }
+                                        WorkspaceTab::Vfx => {
+                                            self.vfx_stage_dirty = true;
                                         }
                                         WorkspaceTab::Ingest => {}
                                     }
@@ -1422,6 +1458,10 @@ impl RustORamaApp {
                         WorkspaceTab::Render => (
                             "Step 4 · Render & Export",
                             "Pick a VFX HDRI or 360° Backplate preset, choose Linear (default) or sRGB gamut, select output formats, and export full-resolution GPU tiles up to 30K.",
+                        ),
+                        WorkspaceTab::Vfx => (
+                            "Step 5 · VFX 3D Lookdev & Calibration",
+                            "Load a textured .OBJ/.GLB 3D model to orbit under your live 32-bit HDRI, toggle 18% Gray / Chrome / Roughness / Metalness, calibrate with Macbeth ColorChecker, or export USD/Blender rigs.",
                         ),
                     };
                     Frame::new()
@@ -2547,6 +2587,13 @@ impl RustORamaApp {
                     self.ui_vfx_render_cards(ui);
                     }
 
+                    // --------------------------------------------------------
+                    // TAB 5: VFX — 3D PBR Stage, Macbeth CCM, Sun & Rig Export
+                    // --------------------------------------------------------
+                    if self.active_tab == WorkspaceTab::Vfx && self.vfx_mode {
+                        self.ui_vfx_tab_inspector(ui);
+                    }
+
                     // Always show status & any warnings/errors clearly on every tab
                     ui.add_space(8.0);
                     ui.add(
@@ -2851,7 +2898,9 @@ impl RustORamaApp {
                     }
                 }
 
-                if self.look360_mode && self.preview_linear.is_some() {
+                if self.active_tab == WorkspaceTab::Vfx && self.vfx_mode {
+                    self.ui_vfx_tab_viewport(ctx, ui, avail);
+                } else if self.look360_mode && self.preview_linear.is_some() {
                     let render_w = (avail.width().round() as usize).clamp(480, 1120);
                     let render_h = (avail.height().round() as usize).clamp(300, 680);
                     if self.look360_dirty || self.look360_texture.is_none() {

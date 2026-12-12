@@ -1167,6 +1167,27 @@ pub fn write_exr_rgba32f(path: &Path, img: &LinearImage) -> Result<()> {
     .with_context(|| format!("Failed to write EXR {}", path.display()))
 }
 
+/// Writes a compact 16-bit half-float RGBA OpenEXR file (~1/4 the size of 32-bit EXR while
+/// preserving full HDR range up to 65,504 linear radiance — ideal for VFX HDRI libraries).
+pub fn write_exr_rgba16f(path: &Path, img: &LinearImage) -> Result<()> {
+    use exr::prelude::f16;
+    exr_io::write_rgba_file(
+        path,
+        img.width as usize,
+        img.height as usize,
+        |x, y| {
+            let p = img.pixel(x as u32, y as u32);
+            (
+                f16::from_f32(p[0].clamp(0.0, 65504.0)),
+                f16::from_f32(p[1].clamp(0.0, 65504.0)),
+                f16::from_f32(p[2].clamp(0.0, 65504.0)),
+                f16::from_f32(p[3].clamp(0.0, 1.0)),
+            )
+        },
+    )
+    .with_context(|| format!("Failed to write 16-bit half-float EXR {}", path.display()))
+}
+
 /// Writes an ACES Filmic tone-mapped 8-bit sRGB PNG preview.
 pub fn write_tonemapped_png(path: &Path, img: &LinearImage, exposure_ev: f32) -> Result<()> {
     let gain = 2.0_f32.powf(exposure_ev);

@@ -1,6 +1,7 @@
 //! Unified Carbon GPU Panorama & 32-bit HDRI Stitching Engine.
 //! Shared by both `stitch-cli` and `stitch-gui`.
 
+pub mod mesh_viewer;
 pub mod vfx;
 pub mod webview;
 

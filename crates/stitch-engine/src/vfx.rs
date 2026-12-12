@@ -552,9 +552,169 @@ print("Loaded Rust'o'rama HDRI & Sun Rig:", hdri_path)
         .with_context(|| format!("Failed to write Blender rig script {}", path.display()))
 }
 
+/// Standard 24-patch Macbeth ColorChecker D65 Linear sRGB reference values (6 columns × 4 rows).
+const MACBETH_REF_LINEAR: [[f32; 3]; 24] = [
+    // Row 1: Dark Skin, Light Skin, Blue Sky, Foliage, Blue Flower, Bluish Green
+    [0.168, 0.082, 0.056], [0.565, 0.319, 0.223], [0.114, 0.202, 0.347],
+    [0.102, 0.147, 0.056], [0.223, 0.216, 0.440], [0.133, 0.515, 0.413],
+    // Row 2: Orange, Purplish Blue, Moderate Red, Purple, Yellow Green, Orange Yellow
+    [0.694, 0.205, 0.028], [0.070, 0.105, 0.392], [0.546, 0.095, 0.122],
+    [0.107, 0.044, 0.144], [0.352, 0.503, 0.051], [0.768, 0.366, 0.025],
+    // Row 3: Blue, Green, Red, Yellow, Magenta, Cyan
+    [0.028, 0.050, 0.314], [0.067, 0.305, 0.070], [0.434, 0.036, 0.044],
+    [0.847, 0.584, 0.015], [0.515, 0.091, 0.305], [0.000, 0.235, 0.392],
+    // Row 4: White, Neutral 8, Neutral 6.5, Neutral 5, Neutral 3.5, Black
+    [0.913, 0.913, 0.896], [0.591, 0.591, 0.591], [0.362, 0.362, 0.362],
+    [0.198, 0.198, 0.198], [0.090, 0.090, 0.090], [0.031, 0.031, 0.031],
+];
+
+/// Result of a 24-patch Macbeth ColorChecker linear 3×3 color matrix calibration.
+#[derive(Debug, Clone, Copy)]
+pub struct MacbethCalibration {
+    /// Row-major 3×3 linear RGB color correction matrix.
+    pub matrix: [[f32; 3]; 3],
+    /// RMS linear color error across the 24 patches before calibration.
+    pub rms_before: f32,
+    /// RMS linear color error across the 24 patches after calibration.
+    pub rms_after: f32,
+}
+
+/// Samples a 6×4 Macbeth ColorChecker chart inside `chart_rect_uv` (`[u0, v0, u1, v1]`)
+/// of a 32-bit linear reference image and solves the least-squares 3×3 linear Color
+/// Correction Matrix (`CCM`) against D65 reference patches.
+pub fn calibrate_macbeth_colorchecker(
+    chart_img: &LinearImage,
+    chart_rect_uv: [f32; 4],
+) -> MacbethCalibration {
+    let w = chart_img.width as f32;
+    let h = chart_img.height as f32;
+    let [u0, v0, u1, v1] = chart_rect_uv;
+    let mut measured = [[0.0_f32; 3]; 24];
+
+    for row in 0..4 {
+        for col in 0..6 {
+            let cu = u0 + ((col as f32 + 0.5) / 6.0) * (u1 - u0);
+            let cv = v0 + ((row as f32 + 0.5) / 4.0) * (v1 - v0);
+            let cx = (cu * w) as i32;
+            let cy = (cv * h) as i32;
+            let rad = (((u1 - u0) * w / 28.0).round() as i32).clamp(2, 16);
+            let mut sum = [0.0_f32; 3];
+            let mut cnt = 0.0_f32;
+            for dy in -rad..=rad {
+                let py = (cy + dy).clamp(0, chart_img.height as i32 - 1) as u32;
+                for dx in -rad..=rad {
+                    let px = (cx + dx).clamp(0, chart_img.width as i32 - 1) as u32;
+                    let p = chart_img.pixel(px, py);
+                    if p[3] > 0.5 {
+                        sum[0] += p[0].max(0.0);
+                        sum[1] += p[1].max(0.0);
+                        sum[2] += p[2].max(0.0);
+                        cnt += 1.0;
+                    }
+                }
+            }
+            let idx = row * 6 + col;
+            if cnt > 0.0 {
+                measured[idx] = [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt];
+            }
+        }
+    }
+
+    // Solve 3x3 CCM M minimizing || M * measured_i - ref_i ||^2 via Ridge-stabilized normal equations
+    let mut ata = nalgebra::Matrix3::<f64>::from_diagonal_element(1e-4);
+    let mut atb = nalgebra::Matrix3::<f64>::zeros();
+    for i in 0..24 {
+        let m = nalgebra::Vector3::new(
+            measured[i][0] as f64,
+            measured[i][1] as f64,
+            measured[i][2] as f64,
+        );
+        let r = nalgebra::Vector3::new(
+            MACBETH_REF_LINEAR[i][0] as f64,
+            MACBETH_REF_LINEAR[i][1] as f64,
+            MACBETH_REF_LINEAR[i][2] as f64,
+        );
+        ata += m * m.transpose();
+        atb += m * r.transpose();
+    }
+
+    let ccm_t = ata
+        .try_inverse()
+        .map(|inv| inv * atb)
+        .unwrap_or_else(nalgebra::Matrix3::identity);
+    let ccm = ccm_t.transpose();
+
+    let matrix = [
+        [ccm[(0, 0)] as f32, ccm[(0, 1)] as f32, ccm[(0, 2)] as f32],
+        [ccm[(1, 0)] as f32, ccm[(1, 1)] as f32, ccm[(1, 2)] as f32],
+        [ccm[(2, 0)] as f32, ccm[(2, 1)] as f32, ccm[(2, 2)] as f32],
+    ];
+
+    let mut sq_before = 0.0_f32;
+    let mut sq_after = 0.0_f32;
+    for i in 0..24 {
+        let m = measured[i];
+        let r = MACBETH_REF_LINEAR[i];
+        for c in 0..3 {
+            let db = m[c] - r[c];
+            sq_before += db * db;
+            let cal = matrix[c][0] * m[0] + matrix[c][1] * m[1] + matrix[c][2] * m[2];
+            let da = cal - r[c];
+            sq_after += da * da;
+        }
+    }
+
+    MacbethCalibration {
+        matrix,
+        rms_before: (sq_before / 72.0).sqrt(),
+        rms_after: (sq_after / 72.0).sqrt(),
+    }
+}
+
+/// Applies a 3×3 linear color correction matrix (e.g. from Macbeth ColorChecker calibration)
+/// across a 32-bit scene-linear HDRI in parallel.
+pub fn apply_color_matrix_3x3(img: &mut LinearImage, m: [[f32; 3]; 3]) {
+    img.pixels.par_iter_mut().for_each(|p| {
+        if p[3] < 0.5 {
+            return;
+        }
+        let r = p[0];
+        let g = p[1];
+        let b = p[2];
+        p[0] = (m[0][0] * r + m[0][1] * g + m[0][2] * b).max(0.0);
+        p[1] = (m[1][0] * r + m[1][1] * g + m[1][2] * b).max(0.0);
+        p[2] = (m[2][0] * r + m[2][1] * g + m[2][2] * b).max(0.0);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_macbeth_colorchecker_recovers_color_cast() {
+        // Synthesize a 24-patch Macbeth chart with a strong green/blue tint + 0.5x exposure cast
+        let mut chart = LinearImage::new(240, 160);
+        for row in 0..4 {
+            for col in 0..6 {
+                let ref_c = MACBETH_REF_LINEAR[row * 6 + col];
+                // Cast: R*0.65, G*1.15, B*0.85
+                let cast = [ref_c[0] * 0.65, ref_c[1] * 1.15, ref_c[2] * 0.85, 1.0];
+                for y in (row * 40)..((row + 1) * 40) {
+                    for x in (col * 40)..((col + 1) * 40) {
+                        chart.set_pixel(x as u32, y as u32, cast);
+                    }
+                }
+            }
+        }
+        let cal = calibrate_macbeth_colorchecker(&chart, [0.0, 0.0, 1.0, 1.0]);
+        assert!(
+            cal.rms_after < cal.rms_before * 0.1 && cal.rms_after < 0.01,
+            "Expected Macbeth CCM to eliminate color cast: before={}, after={}",
+            cal.rms_before,
+            cal.rms_after
+        );
+    }
 
     #[test]
     fn test_sun_analysis_and_clipped_sun_reconstruction() {

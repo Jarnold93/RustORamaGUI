@@ -1,15 +1,20 @@
-//! VFX Mode UI widgets & floating Lookdev Spheres window (`vfx_mode == true`).
+//! VFX Mode UI widgets, dedicated `VFX` tab 3D PBR Stage viewport, Macbeth ColorChecker CCM,
+//! Compact 16-bit Half-Float EXR export, and floating Lookdev Spheres window (`vfx_mode == true`).
 //!
 //! Kept completely separate from Simple mode so casual panorama users get a clean,
 //! uncluttered interface while VFX/lookdev artists can flip on the top-left `VFX` toggle.
 
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke,
-    TextureOptions, Vec2,
+    self, Align2, Color32, ColorImage, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText,
+    Sense, Stroke, TextureOptions, Vec2,
+};
+use stitch_engine::mesh_viewer::{
+    LookdevMaterialMode, LookdevMesh, LookdevMeshPreset, render_pbr_mesh_stage,
 };
 use stitch_engine::vfx::{
-    CinemaSensor, analyze_sun_and_hdri, extract_cinema_backplate, reconstruct_clipped_sun,
-    render_lookdev_spheres, write_blender_world_script, write_usd_domelight_rig,
+    CinemaSensor, analyze_sun_and_hdri, apply_color_matrix_3x3, calibrate_macbeth_colorchecker,
+    extract_cinema_backplate, reconstruct_clipped_sun, render_lookdev_spheres,
+    write_blender_world_script, write_usd_domelight_rig,
 };
 
 use crate::theme::{
@@ -19,7 +24,357 @@ use crate::worker::WorkerCmd;
 use crate::RustORamaApp;
 
 impl RustORamaApp {
-    /// Blend-tab VFX card: Solar telemetry, Center Sun at 0°, and Clipped Sun-Disk Reconstruction.
+    /// Full-viewport interactive 3D PBR Lookdev Stage rendered when `active_tab == WorkspaceTab::Vfx`.
+    /// Left-drag orbits the 3D model, right-drag spins the 32-bit HDRI environment, scroll zooms.
+    pub(crate) fn ui_vfx_tab_viewport(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        avail: Rect,
+    ) {
+        let Some(ref lin) = self.preview_linear else {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(avail), |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("Load & Stitch an HDRI first to light 3D models in the VFX Stage.")
+                            .size(16.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
+            });
+            return;
+        };
+
+        let resp = ui.interact(avail, ui.id().with("vfx_3d_stage"), Sense::click_and_drag());
+        let right_or_shift = ctx.input(|i| i.pointer.secondary_down() || i.modifiers.shift);
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            if right_or_shift {
+                self.vfx_stage_params.env_yaw_rad += d.x * 0.010;
+            } else {
+                self.vfx_stage_params.cam_yaw_rad -= d.x * 0.010;
+                self.vfx_stage_params.cam_pitch_rad =
+                    (self.vfx_stage_params.cam_pitch_rad + d.y * 0.008).clamp(-1.42, 1.42);
+            }
+            self.vfx_stage_dirty = true;
+        }
+        if resp.hovered() {
+            let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.1 {
+                self.vfx_stage_params.cam_dist =
+                    (self.vfx_stage_params.cam_dist * (1.0 - scroll * 0.002)).clamp(1.4, 8.0);
+                self.vfx_stage_dirty = true;
+            }
+        }
+
+        let rw = (avail.width().round() as u32).clamp(480, 1080);
+        let rh = (avail.height().round() as u32).clamp(300, 680);
+        if self.vfx_stage_dirty || self.vfx_stage_tex.is_none() {
+            let stage_lin =
+                render_pbr_mesh_stage(&self.vfx_mesh, lin, &self.vfx_stage_params, rw, rh);
+            let rgba = stage_lin.to_tonemapped_rgba8_gamuts(
+                self.exposure_ev,
+                self.scene_gamut,
+                self.tonemap,
+            );
+            self.vfx_stage_tex = Some(ctx.load_texture(
+                "rustorama_vfx_3d_stage",
+                ColorImage::from_rgba_unmultiplied(
+                    [stage_lin.width as usize, stage_lin.height as usize],
+                    &rgba,
+                ),
+                TextureOptions::LINEAR,
+            ));
+            self.vfx_stage_dirty = false;
+        }
+
+        if let Some(ref tex) = self.vfx_stage_tex {
+            ui.painter().with_clip_rect(avail.shrink(2.0)).image(
+                tex.id(),
+                avail.shrink(2.0),
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+
+        // Top-left 3D Stage HUD badge
+        egui::Area::new(egui::Id::new("rustorama_vfx_stage_hud"))
+            .fixed_pos(avail.min + Vec2::new(14.0, 12.0))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(18, 21, 28, 224))
+                    .stroke(Stroke::new(1.0_f32, ACCENT_CYAN))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "3D PBR STAGE  ·  {} ({} tris)  ·  {}  ·  Left-drag: Orbit · Right/Shift-drag: Spin HDRI · Scroll: Zoom",
+                                    self.vfx_mesh.name,
+                                    self.vfx_mesh.indices.len(),
+                                    self.vfx_stage_params.material_mode.label(),
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(ACCENT_CYAN),
+                            );
+                            if ui.small_button("Reset").clicked() {
+                                self.vfx_stage_params.cam_yaw_rad = 0.45;
+                                self.vfx_stage_params.cam_pitch_rad = 0.22;
+                                self.vfx_stage_params.cam_dist = 2.8;
+                                self.vfx_stage_params.env_yaw_rad = 0.0;
+                                self.vfx_stage_dirty = true;
+                            }
+                        });
+                    });
+            });
+    }
+
+    /// Right-hand inspector panels for the dedicated `VFX` workspace tab.
+    pub(crate) fn ui_vfx_tab_inspector(&mut self, ui: &mut egui::Ui) {
+        // CARD 1: 3D Lookdev Model & PBR Material Controls
+        card_frame().show(ui, |ui| {
+            ui.label(
+                RichText::new("3D Model & HDRI Lookdev")
+                    .size(14.0)
+                    .strong()
+                    .color(ACCENT_CYAN),
+            );
+            ui.label(
+                RichText::new("Load any .OBJ or .GLB 3D model to inspect how your 32-bit HDRI lights real geometry, textures, reflections, and roughness.")
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(
+                        self.vfx_mesh_preset == LookdevMeshPreset::TorusKnot,
+                        "Torus Knot",
+                    )
+                    .clicked()
+                {
+                    self.vfx_mesh_preset = LookdevMeshPreset::TorusKnot;
+                    self.vfx_mesh = LookdevMesh::procedural_torus_knot();
+                    self.vfx_stage_dirty = true;
+                }
+                if ui
+                    .selectable_label(
+                        self.vfx_mesh_preset == LookdevMeshPreset::LookdevSphere,
+                        "Sphere",
+                    )
+                    .clicked()
+                {
+                    self.vfx_mesh_preset = LookdevMeshPreset::LookdevSphere;
+                    self.vfx_mesh = LookdevMesh::procedural_sphere();
+                    self.vfx_stage_dirty = true;
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Load 3D Model (.obj / .glb)...")
+                    .on_hover_text("Load a Wavefront .obj (with optional .mtl diffuse texture) or binary glTF 2.0 .glb model with embedded base-color texture.")
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("Load 3D Lookdev Model (.obj / .glb)")
+                        .add_filter("3D Models (.obj, .glb)", &["obj", "glb"])
+                        .pick_file()
+                {
+                    match LookdevMesh::load_from_path(&path) {
+                        Ok(mesh) => {
+                            self.status_msg = format!(
+                                "Loaded 3D model {} ({} triangles{}).",
+                                mesh.name,
+                                mesh.indices.len(),
+                                if mesh.albedo_tex.is_some() { ", textured" } else { "" }
+                            );
+                            self.vfx_mesh = mesh;
+                            self.vfx_mesh_preset = LookdevMeshPreset::CustomModel;
+                            self.vfx_stage_dirty = true;
+                        }
+                        Err(e) => {
+                            self.last_error = Some(format!("3D model load failed: {e:#}"));
+                        }
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("Load Albedo Texture...")
+                    .on_hover_text("Load a custom PNG/JPEG/EXR base-color texture onto the active 3D model.")
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("Load Base-Color Texture")
+                        .add_filter("Images", &["png", "jpg", "jpeg", "tif", "tiff", "exr"])
+                        .pick_file()
+                {
+                    match stitch_io::load_linear_image(&path) {
+                        Ok(tex) => {
+                            self.vfx_mesh.albedo_tex = Some(tex);
+                            self.vfx_stage_params.material_mode = LookdevMaterialMode::Textured;
+                            self.vfx_stage_dirty = true;
+                            self.status_msg = format!("Applied albedo texture: {}", path.display());
+                        }
+                        Err(e) => self.last_error = Some(format!("Texture load failed: {e:#}")),
+                    }
+                }
+                if self.vfx_mesh.albedo_tex.is_some() && ui.small_button("Clear Tex").clicked() {
+                    self.vfx_mesh.albedo_tex = None;
+                    self.vfx_stage_dirty = true;
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.label(RichText::new("Material Override").size(11.5).strong());
+            ui.horizontal(|ui| {
+                for mode in LookdevMaterialMode::ALL {
+                    let short = match mode {
+                        LookdevMaterialMode::Textured => "Textured",
+                        LookdevMaterialMode::MatteGray18 => "18% Gray",
+                        LookdevMaterialMode::ChromeMirror => "Chrome",
+                    };
+                    if ui
+                        .selectable_value(&mut self.vfx_stage_params.material_mode, mode, short)
+                        .changed()
+                    {
+                        self.vfx_stage_dirty = true;
+                    }
+                }
+            });
+
+            if self.vfx_stage_params.material_mode == LookdevMaterialMode::Textured {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Roughness:").size(11.0).color(TEXT_MUTED));
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.vfx_stage_params.roughness, 0.02..=1.0)
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        self.vfx_stage_dirty = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Metalness:").size(11.0).color(TEXT_MUTED));
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.vfx_stage_params.metalness, 0.0..=1.0)
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        self.vfx_stage_dirty = true;
+                    }
+                });
+            }
+
+            let mut env_deg = self.vfx_stage_params.env_yaw_rad.to_degrees();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Env Spin:").size(11.0).color(TEXT_MUTED));
+                if ui
+                    .add(egui::Slider::new(&mut env_deg, -180.0..=180.0).suffix("°"))
+                    .changed()
+                {
+                    self.vfx_stage_params.env_yaw_rad = env_deg.to_radians();
+                    self.vfx_stage_dirty = true;
+                }
+            });
+            if ui
+                .checkbox(&mut self.vfx_stage_params.show_sky_backdrop, "Show HDRI Sky Backdrop")
+                .changed()
+            {
+                self.vfx_stage_dirty = true;
+            }
+        });
+
+        // CARD 2: Macbeth 24-Patch ColorChecker Calibration
+        ui.add_space(7.0);
+        card_frame().show(ui, |ui| {
+            ui.label(
+                RichText::new("Macbeth ColorChecker Calibration")
+                    .size(14.0)
+                    .strong()
+                    .color(ACCENT_CYAN),
+            );
+            ui.label(
+                RichText::new("Load a cropped 6×4 Macbeth ColorChecker reference shot to solve a 3×3 linear CCM & neutral white balance.")
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Load Chart Frame...")
+                    .on_hover_text("Load a 24-patch ColorChecker image (RAW/DNG/EXR/PNG/JPG) to compute the exact 3×3 linear color matrix.")
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("Load Macbeth 24-Patch ColorChecker Frame")
+                        .add_filter("Images & RAW", &["dng", "exr", "png", "jpg", "jpeg", "tif", "tiff", "heic"])
+                        .pick_file()
+                {
+                    match stitch_io::load_linear_image(&path) {
+                        Ok(chart_img) => {
+                            let cal = calibrate_macbeth_colorchecker(
+                                &chart_img,
+                                [0.05, 0.05, 0.95, 0.95],
+                            );
+                            self.vfx_macbeth_cal = Some(cal);
+                            self.status_msg = format!(
+                                "Solved Macbeth 3×3 CCM (RMS {:.4} -> {:.4}).",
+                                cal.rms_before, cal.rms_after
+                            );
+                        }
+                        Err(e) => self.last_error = Some(format!("Chart load failed: {e:#}")),
+                    }
+                }
+                if let Some(cal) = self.vfx_macbeth_cal
+                    && ui
+                        .add_enabled(
+                            self.preview_linear.is_some(),
+                            egui::Button::new("Apply CCM"),
+                        )
+                        .on_hover_text("Apply the solved 3×3 linear color correction matrix to the active 32-bit HDRI (Ctrl+Z undoes).")
+                        .clicked()
+                {
+                    self.push_undo(true);
+                    if let Some(ref mut lin) = self.preview_linear {
+                        apply_color_matrix_3x3(lin, cal.matrix);
+                        self.preview_linear_gen = self.preview_linear_gen.wrapping_add(1);
+                        self.preview_dirty_tonemap = true;
+                        self.vfx_stage_dirty = true;
+                        self.lookdev_dirty = true;
+                        self.status_msg = "Applied Macbeth 3×3 linear CCM to HDRI.".into();
+                    }
+                }
+            });
+            if let Some(cal) = self.vfx_macbeth_cal {
+                ui.label(
+                    RichText::new(format!(
+                        "24-Patch RMS Error: {:.4} → {:.4} lin",
+                        cal.rms_before, cal.rms_after
+                    ))
+                    .monospace()
+                    .size(10.8)
+                    .color(Color32::from_rgb(74, 222, 128)),
+                );
+            }
+        });
+
+        // CARD 3: Solar Telemetry & Clipped Sun Reconstruction
+        self.ui_vfx_sun_card(ui);
+
+        // CARDS 4 & 5: Virtual Cinema Backplate + USD / Blender / Compact 16f EXR Export
+        self.ui_vfx_render_cards(ui);
+    }
+
+    /// VFX Sun & HDRI Telemetry card.
     pub(crate) fn ui_vfx_sun_card(&mut self, ui: &mut egui::Ui) {
         if !self.vfx_mode {
             return;
@@ -116,12 +471,12 @@ impl RustORamaApp {
                         .add_enabled(
                             self.preview_linear.is_some(),
                             egui::Button::new(if self.lookdev_open {
-                                "Lookdev: ON"
+                                "3-Ball Popout: ON"
                             } else {
-                                "3D Lookdev"
+                                "3-Ball Popout"
                             }),
                         )
-                        .on_hover_text("Open live 3D Chrome, 18% Matte Gray & Brushed Metal spheres lit in real time by your 32-bit HDRI.")
+                        .on_hover_text("Open floating Chrome + 18% Matte Gray + Brushed Metal comparison balls.")
                         .clicked()
                     {
                         self.lookdev_open = !self.lookdev_open;
@@ -151,6 +506,7 @@ impl RustORamaApp {
                         self.vfx_sun_analysis = Some(updated);
                         self.preview_linear_gen = self.preview_linear_gen.wrapping_add(1);
                         self.preview_dirty_tonemap = true;
+                        self.vfx_stage_dirty = true;
                         self.lookdev_dirty = true;
                         self.status_msg = format!(
                             "Reconstructed HDR sun peak to {:.0} lin ({:+.1} EV).",
@@ -168,7 +524,7 @@ impl RustORamaApp {
         });
     }
 
-    /// Render-tab VFX cards: Virtual Cinema Backplate Extractor + USD / Blender Rig Export.
+    /// Virtual Cinema Backplate Extractor + Compact 16-bit Half-Float EXR + USD / Blender Rig Export.
     pub(crate) fn ui_vfx_render_cards(&mut self, ui: &mut egui::Ui) {
         if !self.vfx_mode {
             return;
@@ -260,16 +616,36 @@ impl RustORamaApp {
         ui.add_space(7.0);
         card_frame().show(ui, |ui| {
             ui.label(
-                RichText::new("3D Pipeline Rig Export")
+                RichText::new("3D Pipeline & Compact HDR Export")
                     .size(14.0)
                     .strong()
                     .color(ACCENT_CYAN),
             );
             ui.label(
-                RichText::new("Export a matched DomeLight + directional Sun rig with exact azimuth & elevation.")
+                RichText::new("Export a compact 16-bit half-float EXR (~1/4 size) or matched USD / Blender DomeLight + Sun rig.")
                     .size(10.5)
                     .color(TEXT_MUTED),
             );
+            ui.add_space(4.0);
+            if ui
+                .add_enabled(
+                    self.preview_linear.is_some(),
+                    egui::Button::new("Export Compact 16-bit Half-Float EXR")
+                        .min_size(Vec2::new(ui.available_width(), 25.0)),
+                )
+                .on_hover_text("Writes a compact 16-bit half-float OpenEXR (~1/4 the disk size of 32-bit EXR while preserving full HDR range up to 65,504 linear).")
+                .clicked()
+                && let Some(ref lin) = self.preview_linear
+                && let Some(p) = rfd::FileDialog::new()
+                    .set_file_name("panorama_16f.exr")
+                    .add_filter("OpenEXR 16-bit Half-Float", &["exr"])
+                    .save_file()
+            {
+                match stitch_io::write_exr_rgba16f(&p, lin) {
+                    Ok(()) => self.status_msg = format!("Exported 16-bit half-float EXR: {}", p.display()),
+                    Err(e) => self.last_error = Some(format!("{e:#}")),
+                }
+            }
             ui.add_space(4.0);
             let sun = self
                 .vfx_sun_analysis
@@ -384,7 +760,6 @@ impl RustORamaApp {
                     Stroke::new(1.0_f32, BORDER_SLATE),
                     egui::StrokeKind::Inside,
                 );
-                // Labels below each sphere
                 for (i, lbl) in [
                     "CHROME MIRROR",
                     "18% MATTE GRAY (DIFFUSE IBL)",
