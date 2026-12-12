@@ -313,10 +313,14 @@ struct RustORamaApp {
     status_msg: String,
     last_error: Option<String>,
 
-    // Optional automated screenshot capture
+    // Optional automated screenshot / demo video capture
     screenshot_path: Option<PathBuf>,
     screenshot_countdown: u8,
     screenshot_requested: bool,
+    record_demo_dir: Option<PathBuf>,
+    record_frame_idx: usize,
+    record_waiting_shot: bool,
+    record_settle_ticks: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +376,7 @@ impl RustORamaApp {
         startup_paths: Vec<PathBuf>,
         startup_project: Option<PathBuf>,
         screenshot_path: Option<PathBuf>,
+        record_demo_dir: Option<PathBuf>,
     ) -> Self {
         apply_carbon_theme(&cc.egui_ctx);
         let worker = WorkerHandle::spawn(cc.egui_ctx.clone());
@@ -521,6 +526,10 @@ impl RustORamaApp {
             screenshot_path,
             screenshot_countdown: 4,
             screenshot_requested: false,
+            record_demo_dir,
+            record_frame_idx: 0,
+            record_waiting_shot: false,
+            record_settle_ticks: 2,
         };
 
         if let Some(proj) = startup_project {
@@ -1279,58 +1288,7 @@ impl RustORamaApp {
                         let _ = self.worker.tx.send(WorkerCmd::SaveProject { path: p });
                     }
 
-                    ui.add_space(6.0);
-                    // Top-left Simple | VFX Studio Mode segmented toggle
-                    Frame::new()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(3, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                let simple_btn = egui::Button::new(
-                                    RichText::new("Simple").size(11.5).color(if !self.vfx_mode {
-                                        Color32::WHITE
-                                    } else {
-                                        TEXT_MUTED
-                                    }),
-                                )
-                                .fill(if !self.vfx_mode { BG_ELEVATED } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(4));
-                                if ui
-                                    .add(simple_btn)
-                                    .on_hover_text("Simple Mode: clean, uncluttered panorama & HDRI interface.")
-                                    .clicked()
-                                {
-                                    self.vfx_mode = false;
-                                    if self.active_tab == WorkspaceTab::Vfx {
-                                        self.active_tab = WorkspaceTab::Seams;
-                                    }
-                                }
-                                let vfx_btn = egui::Button::new(
-                                    RichText::new("VFX").size(11.5).strong().color(if self.vfx_mode {
-                                        Color32::from_rgb(16, 20, 26)
-                                    } else {
-                                        ACCENT_CYAN
-                                    }),
-                                )
-                                .fill(if self.vfx_mode { ACCENT_CYAN } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(4));
-                                if ui
-                                    .add(vfx_btn)
-                                    .on_hover_text("VFX Mode: unlocks 3D Lookdev IBL Spheres, Sun Reconstruction, Cinema Backplate Extractor, and USD/Blender Rig Export.")
-                                    .clicked()
-                                {
-                                    self.vfx_mode = true;
-                                    self.lookdev_dirty = true;
-                                }
-                            });
-                        });
-
-                    // Right: Export CTA
+                    // Right: Export CTA + Simple | VFX Mode Toggle (zero overlap with centered tabs!)
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let export_btn = egui::Button::new(
                             RichText::new("  Export EXR  ")
@@ -1348,6 +1306,57 @@ impl RustORamaApp {
                         {
                             self.trigger_export();
                         }
+
+                        ui.add_space(6.0);
+                        Frame::new()
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(3, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let vfx_btn = egui::Button::new(
+                                        RichText::new("VFX").size(11.5).strong().color(if self.vfx_mode {
+                                            Color32::from_rgb(16, 20, 26)
+                                        } else {
+                                            ACCENT_CYAN
+                                        }),
+                                    )
+                                    .fill(if self.vfx_mode { ACCENT_CYAN } else { Color32::TRANSPARENT })
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(4));
+                                    if ui
+                                        .add(vfx_btn)
+                                        .on_hover_text("VFX Mode: unlocks the VFX Tab (3D PBR Model Viewer, Macbeth ColorChecker, Sun Reconstruction, Cinema Backplates & USD/Blender Rigs).")
+                                        .clicked()
+                                    {
+                                        self.vfx_mode = true;
+                                        self.lookdev_dirty = true;
+                                        self.vfx_stage_dirty = true;
+                                    }
+                                    let simple_btn = egui::Button::new(
+                                        RichText::new("Simple").size(11.5).color(if !self.vfx_mode {
+                                            Color32::WHITE
+                                        } else {
+                                            TEXT_MUTED
+                                        }),
+                                    )
+                                    .fill(if !self.vfx_mode { BG_ELEVATED } else { Color32::TRANSPARENT })
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(4));
+                                    if ui
+                                        .add(simple_btn)
+                                        .on_hover_text("Simple Mode: clean, uncluttered panorama & HDRI interface.")
+                                        .clicked()
+                                    {
+                                        self.vfx_mode = false;
+                                        if self.active_tab == WorkspaceTab::Vfx {
+                                            self.active_tab = WorkspaceTab::Seams;
+                                        }
+                                    }
+                                });
+                            });
                     });
                 });
             });
@@ -4106,6 +4115,114 @@ impl eframe::App for RustORamaApp {
         self.ui_control_point_window(ctx);
         self.ui_lookdev_window(ctx);
 
+        // Automated multi-frame live GUI demo recorder (`--record-demo <dir>`)
+        if let Some(ref out_dir) = self.record_demo_dir.clone() {
+            const TOTAL_FRAMES: usize = 180;
+            let captured = ctx.input(|i| {
+                i.events.iter().find_map(|e| {
+                    if let egui::Event::Screenshot { image, .. } = e {
+                        Some(image.clone())
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(color_img) = captured {
+                let _ = std::fs::create_dir_all(out_dir);
+                let w = color_img.width() as u32;
+                let h = color_img.height() as u32;
+                let raw: Vec<u8> = color_img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                if let Some(rgba_img) = image::RgbaImage::from_raw(w, h, raw) {
+                    let fname = out_dir.join(format!("frame_{:04}.png", self.record_frame_idx));
+                    let _ = rgba_img.save(fname);
+                }
+                self.record_frame_idx += 1;
+                self.record_waiting_shot = false;
+                if self.record_frame_idx >= TOTAL_FRAMES {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                // Advance choreography for next frame
+                let f = self.record_frame_idx;
+                if f < 25 {
+                    // Simple Mode: live EV scrub on stitched panorama
+                    let t = f as f32 / 24.0;
+                    self.exposure_ev = (t * std::f32::consts::TAU).sin() * 1.4;
+                    self.preview_dirty_tonemap = true;
+                } else if f < 45 {
+                    // Flip to VFX Mode + GPU False-Color EV & Clipping Zebra
+                    self.exposure_ev = 0.0;
+                    self.vfx_mode = true;
+                    self.hdr_overlay_mode = if f < 35 { 1 } else { 2 };
+                    self.preview_dirty_tonemap = true;
+                } else if f < 65 {
+                    // 360° Look spherical viewer panning smoothly
+                    self.hdr_overlay_mode = 0;
+                    self.preview_dirty_tonemap = true;
+                    self.look360_mode = true;
+                    let t = (f - 45) as f32 / 20.0;
+                    self.look360_yaw = -0.9 + t * 1.8;
+                    self.look360_pitch = (t * std::f32::consts::PI).sin() * 0.12;
+                    self.look360_dirty = true;
+                } else if f < 110 {
+                    // VFX Tab: 3D PBR Stage — Torus Knot orbit + Roughness & Metalness sweep
+                    self.look360_mode = false;
+                    self.active_tab = WorkspaceTab::Vfx;
+                    let t = (f - 65) as f32 / 44.0;
+                    self.vfx_stage_params.material_mode =
+                        stitch_engine::mesh_viewer::LookdevMaterialMode::Textured;
+                    self.vfx_stage_params.cam_yaw_rad = 0.3 + t * std::f32::consts::TAU * 0.75;
+                    self.vfx_stage_params.cam_pitch_rad = 0.15 + (t * std::f32::consts::PI).sin() * 0.25;
+                    self.vfx_stage_params.roughness = 0.05 + 0.75 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
+                    self.vfx_stage_params.metalness = 0.15 + 0.80 * t;
+                    self.vfx_stage_dirty = true;
+                } else if f < 130 {
+                    // VFX Tab: 18% Matte Gray override orbiting
+                    let t = (f - 110) as f32 / 20.0;
+                    self.vfx_stage_params.material_mode =
+                        stitch_engine::mesh_viewer::LookdevMaterialMode::MatteGray18;
+                    self.vfx_stage_params.cam_yaw_rad += 0.09;
+                    self.vfx_stage_params.env_yaw_rad = t * std::f32::consts::PI;
+                    self.vfx_stage_dirty = true;
+                } else if f < 155 {
+                    // VFX Tab: Chrome Mirror override spinning 32-bit HDRI 360°
+                    let t = (f - 130) as f32 / 25.0;
+                    self.vfx_stage_params.material_mode =
+                        stitch_engine::mesh_viewer::LookdevMaterialMode::ChromeMirror;
+                    self.vfx_stage_params.env_yaw_rad = std::f32::consts::PI + t * std::f32::consts::TAU;
+                    self.vfx_stage_params.cam_yaw_rad += 0.05;
+                    self.vfx_stage_dirty = true;
+                } else {
+                    // VFX Tab: Lookdev Sphere + Live 3-Ball Popout spinning
+                    if f == 155 {
+                        self.vfx_mesh_preset =
+                            stitch_engine::mesh_viewer::LookdevMeshPreset::LookdevSphere;
+                        self.vfx_mesh =
+                            stitch_engine::mesh_viewer::LookdevMesh::procedural_sphere();
+                        self.vfx_stage_params.material_mode =
+                            stitch_engine::mesh_viewer::LookdevMaterialMode::Textured;
+                        self.vfx_stage_params.roughness = 0.18;
+                        self.vfx_stage_params.metalness = 0.85;
+                        self.lookdev_open = true;
+                    }
+                    self.lookdev_yaw_rad += 0.14;
+                    self.lookdev_dirty = true;
+                    self.vfx_stage_params.env_yaw_rad += 0.10;
+                    self.vfx_stage_dirty = true;
+                }
+                self.record_settle_ticks = 2;
+                ctx.request_repaint();
+            } else if !self.busy && self.preview_texture.is_some() && !self.record_waiting_shot {
+                if self.record_settle_ticks == 0 {
+                    self.record_waiting_shot = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                } else {
+                    self.record_settle_ticks -= 1;
+                    ctx.request_repaint();
+                }
+            }
+        }
+
         // Automated framebuffer screenshot capture once preview is rendered
         if let Some(ref out_path) = self.screenshot_path.clone() {
             let captured = ctx.input(|i| {
@@ -4143,6 +4260,7 @@ fn main() -> eframe::Result<()> {
     let mut startup_paths = Vec::new();
     let mut startup_project = None;
     let mut screenshot_path = None;
+    let mut record_demo_dir = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -4159,6 +4277,12 @@ fn main() -> eframe::Result<()> {
             "--screenshot" => {
                 if i + 1 < args.len() {
                     screenshot_path = Some(PathBuf::from(&args[i + 1]));
+                    i += 1;
+                }
+            }
+            "--record-demo" => {
+                if i + 1 < args.len() {
+                    record_demo_dir = Some(PathBuf::from(&args[i + 1]));
                     i += 1;
                 }
             }
@@ -4188,6 +4312,7 @@ fn main() -> eframe::Result<()> {
                 startup_paths,
                 startup_project,
                 screenshot_path,
+                record_demo_dir,
             )))
         }),
     )
