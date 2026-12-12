@@ -8,7 +8,27 @@ use std::time::Instant;
 use stitch_core::model::OutputProjection;
 use stitch_engine::webview::write_web_viewer_html;
 use stitch_engine::{AlignOptions, RenderOptions, StitchSession};
-use stitch_io::{write_exr_rgba32f, write_tonemapped_png};
+use stitch_io::focus_stack::{FocusMergeMethod, FocusStackOptions, merge_focus_stack_with_options};
+use stitch_io::{load_linear_image, write_exr_rgba32f, write_tonemapped_png};
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FocusMethodArg {
+    Pyramid,
+    Hybrid,
+    Weighted,
+    Depthmap,
+}
+
+impl From<FocusMethodArg> for FocusMergeMethod {
+    fn from(m: FocusMethodArg) -> Self {
+        match m {
+            FocusMethodArg::Pyramid => FocusMergeMethod::Pyramid,
+            FocusMethodArg::Hybrid => FocusMergeMethod::Hybrid,
+            FocusMethodArg::Weighted => FocusMergeMethod::Weighted,
+            FocusMethodArg::Depthmap => FocusMergeMethod::DepthMap,
+        }
+    }
+}
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ProjectionArg {
@@ -44,6 +64,41 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Focus-stack a sequence of focus-bracketed frames (RAW/DNG/CR3/JPEG/PNG/TIFF) into a single sharp image.
+    FocusStack {
+        /// Input focus-bracketed frames.
+        #[arg(required = true)]
+        images: Vec<PathBuf>,
+
+        /// Fusion method: pyramid, hybrid, weighted, or depthmap.
+        #[arg(long, value_enum, default_value_t = FocusMethodArg::Pyramid)]
+        method: FocusMethodArg,
+
+        /// Spatial consistency passes (0..=2).
+        #[arg(long, default_value_t = 1)]
+        consistency: u8,
+
+        /// Background sharpness noise floor.
+        #[arg(long, default_value_t = 0.002)]
+        contrast_threshold: f32,
+
+        /// Disable sequential focus-breathing alignment.
+        #[arg(long, default_value_t = false)]
+        no_align: bool,
+
+        /// Output tone-mapped PNG path.
+        #[arg(long, default_value = "focus_stack.png")]
+        out_png: PathBuf,
+
+        /// Optional 32-bit scene-linear EXR output path.
+        #[arg(long)]
+        out_exr: Option<PathBuf>,
+
+        /// Optional exposure offset in EV for PNG output.
+        #[arg(long, default_value_t = 0.0)]
+        exposure: f32,
+    },
+
     /// Automatically align, seam-find, GPU-warp, and multi-band blend a set of images.
     Stitch {
         /// Input image paths (JPEG, PNG, TIFF, EXR).
@@ -356,6 +411,56 @@ fn main() -> Result<()> {
                 println!("  Wrote {} & {}", exr_out.display(), png_out.display());
             }
             println!("Batch complete in {:.2}s!", t0.elapsed().as_secs_f64());
+        }
+
+        Commands::FocusStack {
+            images,
+            method,
+            consistency,
+            contrast_threshold,
+            no_align,
+            out_png,
+            out_exr,
+            exposure,
+        } => {
+            ensure!(images.len() >= 2, "FocusStack requires at least 2 input images");
+            println!("Loading {} focus-bracketed frames...", images.len());
+            let mut frames = Vec::with_capacity(images.len());
+            for p in &images {
+                frames.push(load_linear_image(p)?);
+            }
+            let opts = FocusStackOptions {
+                method: method.into(),
+                align_focus_breathing: !no_align,
+                consistency: consistency.min(2),
+                contrast_threshold,
+            };
+            let res = merge_focus_stack_with_options(&frames, &opts, |_, msg| {
+                println!("  {msg}");
+            })?;
+            let min_conf = res.confidences.iter().copied().fold(1.0_f32, f32::min);
+            let max_breath = res
+                .alignments
+                .iter()
+                .map(|(s, _, _)| (s - 1.0).abs() * 100.0)
+                .fold(0.0_f32, f32::max);
+            println!(
+                "Aligned {} frames ({}x{}) | max breathing: {:.2}% | min confidence: {:.1}%",
+                frames.len(),
+                res.image.width,
+                res.image.height,
+                max_breath,
+                min_conf * 100.0
+            );
+            write_tonemapped_png(&out_png, &res.image, exposure)?;
+            if let Some(exr_path) = out_exr {
+                write_exr_rgba32f(&exr_path, &res.image)?;
+            }
+            println!(
+                "Focus stack saved to {} in {:.2}s!",
+                out_png.display(),
+                t0.elapsed().as_secs_f64()
+            );
         }
 
         Commands::RenderProject {

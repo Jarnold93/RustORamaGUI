@@ -189,7 +189,16 @@ pub enum WorkerCmd {
         output_srgb: bool,
         exposure_ev: f32,
     },
-    RunFocusStack,
+    RunFocusStack {
+        opts: stitch_io::focus_stack::FocusStackOptions,
+    },
+    ExportFocusStack {
+        image: LinearImage,
+        path: PathBuf,
+        exposure_ev: f32,
+        is_exr: bool,
+        is_tiff16: bool,
+    },
     ExportFull {
         render_opts: RenderOptions,
         post_edits: PostEditStack,
@@ -253,6 +262,7 @@ pub enum WorkerEvent {
         linear: LinearImage,
         depth_map: Vec<u8>,
         alignments: Vec<(f32, f32, f32)>,
+        confidences: Vec<f32>,
         frame_count: usize,
     },
     ExportComplete {
@@ -1127,7 +1137,7 @@ impl WorkerHandle {
                         });
                     }
 
-                    WorkerCmd::RunFocusStack => {
+                    WorkerCmd::RunFocusStack { opts } => {
                         let Some(ref s) = session else {
                             send(WorkerEvent::Error(
                                 "Load 2 or more focus-bracketed frames first.".into(),
@@ -1142,36 +1152,68 @@ impl WorkerHandle {
                         }
                         let frame_count = s.assets.len();
                         send(WorkerEvent::Progress {
-                            fraction: 0.15,
+                            fraction: 0.10,
                             message: format!(
-                                "Aligning focus breathing & fusing {} focus planes...",
-                                frame_count
+                                "Aligning focus breathing & fusing {} focus planes ({})...",
+                                frame_count,
+                                opts.method.label()
                             ),
                         });
                         let frames: Vec<LinearImage> =
                             s.assets.iter().map(|a| a.image.clone()).collect();
-                        match stitch_io::focus_stack::merge_focus_stack_linear(&frames, |p, msg| {
-                            send(WorkerEvent::Progress {
-                                fraction: 0.15 + p * 0.80,
-                                message: msg.to_string(),
-                            });
-                        }) {
+                        match stitch_io::focus_stack::merge_focus_stack_with_options(
+                            &frames,
+                            &opts,
+                            |p, msg| {
+                                send(WorkerEvent::Progress {
+                                    fraction: 0.10 + p * 0.88,
+                                    message: msg.to_string(),
+                                });
+                            },
+                        ) {
                             Ok(res) => {
                                 send(WorkerEvent::Progress {
                                     fraction: 1.0,
                                     message: format!(
-                                        "Focus stack fused ({} planes, focus-breathing compensated).",
-                                        frame_count
+                                        "Focus stack fused ({} planes · {}).",
+                                        frame_count,
+                                        opts.method.label()
                                     ),
                                 });
                                 send(WorkerEvent::FocusStackReady {
                                     linear: res.image,
                                     depth_map: res.depth_map,
                                     alignments: res.alignments,
+                                    confidences: res.confidences,
                                     frame_count,
                                 });
                             }
                             Err(e) => send(WorkerEvent::Error(format!("Focus stack failed: {e:#}"))),
+                        }
+                    }
+                    WorkerCmd::ExportFocusStack {
+                        image,
+                        path,
+                        exposure_ev,
+                        is_exr,
+                        is_tiff16,
+                    } => {
+                        send(WorkerEvent::Progress {
+                            fraction: 0.35,
+                            message: format!("Exporting focus stack to {}...", path.display()),
+                        });
+                        let res = if is_exr {
+                            write_exr_rgba32f(&path, &image)
+                        } else if is_tiff16 {
+                            write_tonemapped_tiff16(&path, &image, exposure_ev)
+                        } else {
+                            write_tonemapped_png(&path, &image, exposure_ev)
+                        };
+                        match res {
+                            Ok(()) => send(WorkerEvent::ExportComplete {
+                                message: format!("Focus stack saved to {}", path.display()),
+                            }),
+                            Err(e) => send(WorkerEvent::Error(format!("Export failed: {e:#}"))),
                         }
                     }
                     WorkerCmd::ExportFull {

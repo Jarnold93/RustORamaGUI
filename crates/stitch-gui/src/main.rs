@@ -232,9 +232,13 @@ struct RustORamaApp {
     denoise_luma: f32,
     denoise_chroma: f32,
 
-    // Focus Stacking (Depth-of-Field) state
+    // Focus Stacking (Depth-of-Field) state & dedicated Focus Mode
+    focus_mode: bool,
+    focus_opts: stitch_io::focus_stack::FocusStackOptions,
     focus_depth_map: Vec<u8>,
     focus_frame_count: usize,
+    focus_alignments: Vec<(f32, f32, f32)>,
+    focus_confidences: Vec<f32>,
     show_focus_map: bool,
 
     // Interactive Horizon / Yaw-Pitch-Roll Straightener
@@ -467,8 +471,12 @@ impl RustORamaApp {
             post_edits: stitch_core::model::PostEditStack::default(),
             denoise_luma: 1.0,
             denoise_chroma: 1.45,
+            focus_mode: false,
+            focus_opts: stitch_io::focus_stack::FocusStackOptions::default(),
             focus_depth_map: Vec::new(),
             focus_frame_count: 0,
+            focus_alignments: Vec::new(),
+            focus_confidences: Vec::new(),
             show_focus_map: false,
             horizon_ypr_deg: [0.0; 3],
             horizon_drag_mode: false,
@@ -564,7 +572,8 @@ impl RustORamaApp {
                     app.preview_dirty_tonemap = true;
                 }
                 app.focus_demo_sources = imgs;
-                app.active_tab = WorkspaceTab::Ingest;
+                app.focus_mode = true;
+                app.vfx_mode = false;
                 app.load_images(startup_paths, false);
             } else {
                 app.load_images(startup_paths, true);
@@ -900,7 +909,7 @@ impl RustORamaApp {
                     self.focal_px = focal_px;
                     self.radial_abc = radial_abc;
                     self.solved_radial_abc = radial_abc;
-                    if self.frames.len() < 2 || self.record_focus_demo_dir.is_some() {
+                    if self.frames.len() < 2 || self.record_focus_demo_dir.is_some() || self.focus_mode {
                         self.busy = false;
                     }
                 }
@@ -1004,6 +1013,7 @@ impl RustORamaApp {
                     linear,
                     depth_map,
                     alignments,
+                    confidences,
                     frame_count,
                 } => {
                     self.busy = false;
@@ -1022,6 +1032,8 @@ impl RustORamaApp {
                     self.genfill_target_mask = vec![0u8; n];
                     self.focus_depth_map = depth_map;
                     self.focus_frame_count = frame_count;
+                    self.focus_alignments = alignments;
+                    self.focus_confidences = confidences;
                     self.show_focus_map = false;
                     self.preview_dirty_tonemap = true;
                     self.status_msg = format!(
@@ -1358,7 +1370,7 @@ impl RustORamaApp {
                             .add_filter("Standard & iPhone Images", &["jpg", "jpeg", "png", "tif", "tiff", "webp", "heic", "heif", "hif"])
                             .pick_files()
                     {
-                        self.load_images(files, true);
+                        self.load_images(files, !self.focus_mode);
                     }
                     if ui
                         .button("Open Project")
@@ -1414,14 +1426,36 @@ impl RustORamaApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
+                                    // Right-to-left layout renders visually as: [ Simple | VFX | Focus ]
+                                    let focus_accent = Color32::from_rgb(168, 85, 247);
+                                    let focus_btn = egui::Button::new(
+                                        RichText::new("Focus").size(11.5).strong().color(if self.focus_mode {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgb(192, 132, 252)
+                                        }),
+                                    )
+                                    .fill(if self.focus_mode { focus_accent } else { Color32::TRANSPARENT })
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(4));
+                                    if ui
+                                        .add(focus_btn)
+                                        .on_hover_text("Focus Mode: dedicated 32-bit Depth-of-Field Focus Stacking workspace (separate from panorama stitching).")
+                                        .clicked()
+                                    {
+                                        self.focus_mode = true;
+                                        self.vfx_mode = false;
+                                        self.show_seams = false;
+                                        self.look360_mode = false;
+                                    }
                                     let vfx_btn = egui::Button::new(
-                                        RichText::new("VFX").size(11.5).strong().color(if self.vfx_mode {
+                                        RichText::new("VFX").size(11.5).strong().color(if self.vfx_mode && !self.focus_mode {
                                             Color32::from_rgb(16, 20, 26)
                                         } else {
                                             ACCENT_CYAN
                                         }),
                                     )
-                                    .fill(if self.vfx_mode { ACCENT_CYAN } else { Color32::TRANSPARENT })
+                                    .fill(if self.vfx_mode && !self.focus_mode { ACCENT_CYAN } else { Color32::TRANSPARENT })
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(4));
                                     if ui
@@ -1429,26 +1463,31 @@ impl RustORamaApp {
                                         .on_hover_text("VFX Mode: unlocks the VFX Tab (3D PBR Model Viewer, Macbeth ColorChecker, Sun Reconstruction, Cinema Backplates & USD/Blender Rigs).")
                                         .clicked()
                                     {
+                                        self.focus_mode = false;
                                         self.vfx_mode = true;
+                                        self.show_focus_map = false;
                                         self.lookdev_dirty = true;
                                         self.vfx_stage_dirty = true;
                                     }
+                                    let is_simple = !self.vfx_mode && !self.focus_mode;
                                     let simple_btn = egui::Button::new(
-                                        RichText::new("Simple").size(11.5).color(if !self.vfx_mode {
+                                        RichText::new("Simple").size(11.5).color(if is_simple {
                                             Color32::WHITE
                                         } else {
                                             TEXT_MUTED
                                         }),
                                     )
-                                    .fill(if !self.vfx_mode { BG_ELEVATED } else { Color32::TRANSPARENT })
+                                    .fill(if is_simple { BG_ELEVATED } else { Color32::TRANSPARENT })
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(4));
                                     if ui
                                         .add(simple_btn)
-                                        .on_hover_text("Simple Mode: clean, uncluttered panorama & HDRI interface.")
+                                        .on_hover_text("Simple Mode: clean, uncluttered panorama & HDRI stitching interface.")
                                         .clicked()
                                     {
+                                        self.focus_mode = false;
                                         self.vfx_mode = false;
+                                        self.show_focus_map = false;
                                         if self.active_tab == WorkspaceTab::Vfx {
                                             self.active_tab = WorkspaceTab::Seams;
                                         }
@@ -1473,6 +1512,14 @@ impl RustORamaApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
+                            if self.focus_mode {
+                                ui.label(
+                                    RichText::new("Focus Stacking Studio · 32-Bit Linear Depth-of-Field")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(192, 132, 252)),
+                                );
+                            } else {
                             let tabs: &[WorkspaceTab] = if self.vfx_mode {
                                 &WorkspaceTab::VFX_TABS
                             } else {
@@ -1531,9 +1578,237 @@ impl RustORamaApp {
                                     }
                                 }
                             }
+                            }
                         });
                     });
             });
+    }
+
+    fn ui_focus_mode_inspector(&mut self, ui: &mut egui::Ui) {
+        let focus_purple = Color32::from_rgb(192, 132, 252);
+        Frame::new()
+            .fill(Color32::from_rgb(24, 20, 36))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(65, 48, 102)))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(9, 7))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Focus Stacking Studio")
+                        .size(12.0)
+                        .strong()
+                        .color(focus_purple),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Load 2–N focus-bracketed macro or landscape shots, pick your fusion method, and merge front-to-back sharp detail in 32-bit linear float.")
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                );
+            });
+        ui.add_space(8.0);
+
+        // Card 1: Alignment & Fusion Engine
+        card_frame().show(ui, |ui| {
+            ui.label(RichText::new("Alignment & Fusion Engine").size(14.0).strong());
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Merge Method").color(TEXT_MUTED))
+                    .on_hover_text("Pyramid: crispest detail. Hybrid: Pyramid detail + Weighted smoothness. Weighted: lowest noise. Depth-Map: natural optical bokeh.");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("focus_method_combo")
+                        .selected_text(self.focus_opts.method.label())
+                        .width(168.0)
+                        .show_ui(ui, |ui| {
+                            for m in stitch_io::focus_stack::FocusMergeMethod::ALL {
+                                ui.selectable_value(&mut self.focus_opts.method, m, m.label());
+                            }
+                        });
+                });
+            });
+
+            ui.checkbox(
+                &mut self.focus_opts.align_focus_breathing,
+                "Align Focus Breathing (Chained)",
+            )
+            .on_hover_text("Sequentially aligns adjacent focus planes to compensate for optical lens magnification shift (focus breathing) and tripod drift.");
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Consistency").color(TEXT_MUTED))
+                    .on_hover_text("Spatial median filter passes on the depth map to remove isolated noise speckles in smooth bokeh.");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (v, lbl) in [(2u8, "Strong"), (1, "Balanced"), (0, "Off")] {
+                        ui.selectable_value(&mut self.focus_opts.consistency, v, lbl);
+                    }
+                });
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Noise Floor").color(TEXT_MUTED))
+                    .on_hover_text("Flat out-of-focus regions below this sharpness threshold blend smoothly instead of chasing sensor grain.");
+                ui.add(
+                    egui::Slider::new(&mut self.focus_opts.contrast_threshold, 0.0..=0.025)
+                        .fixed_decimals(4),
+                );
+            });
+
+            ui.add_space(6.0);
+            if ui
+                .add_enabled(
+                    !self.busy && self.frames.len() >= 2,
+                    egui::Button::new(
+                        RichText::new(format!("Run Focus Stack ({} Frames)", self.frames.len()))
+                            .size(13.0)
+                            .strong()
+                            .color(focus_purple),
+                    )
+                    .min_size(Vec2::new(ui.available_width(), 32.0)),
+                )
+                .on_hover_text("Align focus breathing and merge all loaded frames into a single 32-bit scene-linear focus-stacked image.")
+                .clicked()
+            {
+                self.busy = true;
+                self.progress = 0.05;
+                self.last_error = None;
+                self.status_msg = "Aligning focus breathing & fusing focus stack...".into();
+                let _ = self.worker.tx.send(WorkerCmd::RunFocusStack {
+                    opts: self.focus_opts.clone(),
+                });
+            }
+        });
+
+        ui.add_space(7.0);
+
+        // Card 2: Depth Map & Alignment Telemetry
+        if !self.focus_depth_map.is_empty() {
+            card_frame().show(ui, |ui| {
+                ui.label(RichText::new("Depth Map & Alignment QA").size(14.0).strong());
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(&mut self.show_focus_map, "Show Focus Depth Map")
+                    .on_hover_text("Color-code which focus plane won at each pixel: Cyan = Near -> Gold = Mid -> Magenta = Far.")
+                    .changed()
+                {
+                    self.preview_dirty_tonemap = true;
+                }
+                if self.show_focus_map {
+                    ui.label(
+                        RichText::new("Near (Cyan)  ·  Mid (Gold)  ·  Far (Magenta)")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                }
+                if !self.focus_alignments.is_empty() {
+                    ui.add_space(4.0);
+                    ui.collapsing("Per-Frame Breathing & Confidence", |ui| {
+                        for (i, &(sc, dx, dy)) in self.focus_alignments.iter().enumerate() {
+                            let conf = self.focus_confidences.get(i).copied().unwrap_or(1.0);
+                            let col = if conf >= 0.80 {
+                                Color32::from_rgb(74, 222, 128)
+                            } else if conf >= 0.50 {
+                                ACCENT_AMBER
+                            } else {
+                                Color32::from_rgb(248, 113, 113)
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("#{:02}", i + 1))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:+.2}%  ({:+.1},{:+.1}px)",
+                                        (sc - 1.0) * 100.0,
+                                        dx,
+                                        dy
+                                    ))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(TEXT_PRIMARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:.0}%", conf * 100.0))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(col),
+                                    );
+                                });
+                            });
+                        }
+                    });
+                }
+            });
+            ui.add_space(7.0);
+        }
+
+        // Card 3: Quick Export Focus Stack
+        card_frame().show(ui, |ui| {
+            ui.label(RichText::new("Export Focus Stack").size(14.0).strong());
+            ui.add_space(4.0);
+            let can_export = !self.busy && self.preview_linear.is_some();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(can_export, egui::Button::new("Save PNG"))
+                    .on_hover_text("Export tone-mapped 8-bit sRGB PNG of the focus-stacked image.")
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("focus_stack.png")
+                        .add_filter("PNG Image", &["png"])
+                        .save_file()
+                    && let Some(ref img) = self.preview_linear
+                {
+                    self.busy = true;
+                    let _ = self.worker.tx.send(WorkerCmd::ExportFocusStack {
+                        image: img.clone(),
+                        path,
+                        exposure_ev: self.exposure_ev,
+                        is_exr: false,
+                        is_tiff16: false,
+                    });
+                }
+                if ui
+                    .add_enabled(can_export, egui::Button::new("Save 16-bit TIFF"))
+                    .on_hover_text("Export 16-bit TIFF of the focus-stacked image.")
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("focus_stack.tif")
+                        .add_filter("16-bit TIFF", &["tif", "tiff"])
+                        .save_file()
+                    && let Some(ref img) = self.preview_linear
+                {
+                    self.busy = true;
+                    let _ = self.worker.tx.send(WorkerCmd::ExportFocusStack {
+                        image: img.clone(),
+                        path,
+                        exposure_ev: self.exposure_ev,
+                        is_exr: false,
+                        is_tiff16: true,
+                    });
+                }
+                if ui
+                    .add_enabled(can_export, egui::Button::new("Save 32f EXR"))
+                    .on_hover_text("Export full 32-bit scene-linear OpenEXR of the focus-stacked image.")
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("focus_stack.exr")
+                        .add_filter("OpenEXR 32-bit", &["exr"])
+                        .save_file()
+                    && let Some(ref img) = self.preview_linear
+                {
+                    self.busy = true;
+                    let _ = self.worker.tx.send(WorkerCmd::ExportFocusStack {
+                        image: img.clone(),
+                        path,
+                        exposure_ev: self.exposure_ev,
+                        is_exr: true,
+                        is_tiff16: false,
+                    });
+                }
+            });
+        });
     }
 
     fn ui_right_inspector(&mut self, ctx: &egui::Context) {
@@ -1548,6 +1823,10 @@ impl RustORamaApp {
             )
             .show(ctx, |ui| {
                 ScrollArea::vertical().show(ui, |ui| {
+                    if self.focus_mode {
+                        self.ui_focus_mode_inspector(ui);
+                        return;
+                    }
                     // Contextual step guide explaining what the user can adjust on this tab
                     let (guide_title, guide_body) = match self.active_tab {
                         WorkspaceTab::Ingest => (
@@ -1759,56 +2038,6 @@ impl RustORamaApp {
                                     bright_start: self.bright_source_start,
                                     exposure_comp: self.exposure_comp,
                                 });
-                            }
-
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.label(
-                                RichText::new("Focus Stacking (Depth-of-Field)")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(ACCENT_CYAN),
-                            );
-                            ui.label(
-                                RichText::new("Merge focus-bracketed shots with focus-breathing alignment & halo-free 6-level Laplacian pyramid fusion.")
-                                    .size(10.5)
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.add_space(3.0);
-                            if ui
-                                .add_enabled(
-                                    !self.busy && self.frames.len() >= 2,
-                                    egui::Button::new(
-                                        RichText::new("Focus Stack All Frames")
-                                            .strong()
-                                            .color(ACCENT_CYAN),
-                                    )
-                                    .min_size(Vec2::new(ui.available_width(), 28.0)),
-                                )
-                                .on_hover_text("Align focus-breathing magnification across all loaded frames and fuse the sharpest depth plane at every pixel in 32-bit scene-linear float.")
-                                .clicked()
-                            {
-                                self.busy = true;
-                                self.progress = 0.05;
-                                self.last_error = None;
-                                self.status_msg = "Aligning focus breathing & fusing focus stack...".into();
-                                let _ = self.worker.tx.send(WorkerCmd::RunFocusStack);
-                            }
-                            if !self.focus_depth_map.is_empty() {
-                                if ui
-                                    .checkbox(&mut self.show_focus_map, "Show Focus Depth Map")
-                                    .on_hover_text("Color-code which focus plane won at each pixel: Cyan = Near -> Gold = Mid -> Magenta = Far.")
-                                    .changed()
-                                {
-                                    self.preview_dirty_tonemap = true;
-                                }
-                                if self.show_focus_map {
-                                    ui.label(
-                                        RichText::new("Near (Cyan)  ·  Mid (Gold)  ·  Far (Magenta)")
-                                            .size(10.0)
-                                            .color(TEXT_MUTED),
-                                    );
-                                }
                             }
 
                             if let Some(sel) = self.selected_frame
@@ -3882,7 +4111,7 @@ impl RustORamaApp {
                                             .add_filter("DNG / Camera RAW", &["dng", "arw", "cr2", "cr3", "nef", "raf", "orf", "rw2", "pef", "srw"])
                                             .pick_files()
                                     {
-                                        self.load_images(files, true);
+                                        self.load_images(files, !self.focus_mode);
                                     }
                                     if ui.button("  Load Boat Demo (6×10MP)  ").clicked() {
                                         let demo = find_boat_demo_paths();
@@ -4256,7 +4485,7 @@ impl eframe::App for RustORamaApp {
                 .collect()
         });
         if !dropped.is_empty() && !self.busy {
-            self.load_images(dropped, true);
+            self.load_images(dropped, !self.focus_mode);
         }
 
         self.ui_top_bar(ctx);

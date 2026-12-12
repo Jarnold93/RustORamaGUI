@@ -745,9 +745,33 @@ pub fn load_raw_linear(path: &Path) -> Result<LinearImage> {
         ],
     };
 
-    let intermediate = developer
-        .develop_intermediate(&raw_img)
-        .map_err(|e| anyhow::anyhow!("Failed to develop RAW/DNG {}: {e}", path.display()))?;
+    // Guard against upstream `rawler` crop-rect assertions on newer C-RAW cameras (e.g. Canon EOS R5 Mark II):
+    // if the full crop pipeline panics, cleanly fall back to Demosaic + WhiteBalance + Calibrate without crop.
+    let intermediate = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        developer.develop_intermediate(&raw_img)
+    })) {
+        Ok(res) => res
+            .map_err(|e| anyhow::anyhow!("Failed to develop RAW/DNG {}: {e}", path.display()))?,
+        Err(_) => {
+            let fallback_dev = RawDevelop {
+                steps: vec![
+                    ProcessingStep::Demosaic,
+                    ProcessingStep::WhiteBalance,
+                    ProcessingStep::Calibrate,
+                ],
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fallback_dev.develop_intermediate(&raw_img)
+            }))
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "RAW camera model in {} is not yet supported by rawler 0.7 — convert to 16-bit TIFF or DNG first.",
+                    path.display()
+                )
+            })?
+            .map_err(|e| anyhow::anyhow!("Failed to develop RAW/DNG {}: {e}", path.display()))?
+        }
+    };
 
     let dim = intermediate.dim();
     let (w, h) = (dim.w as u32, dim.h as u32);

@@ -10,6 +10,61 @@ use rayon::prelude::*;
 
 use crate::LinearImage;
 
+/// Focus-stacking fusion algorithm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusMergeMethod {
+    /// 6-level Multi-Band Laplacian Pyramid fusion with anti-ringing envelope clamp (crispest detail).
+    #[default]
+    Pyramid,
+    /// Combines crisp high-frequency Pyramid micro-detail with silky Weighted low-frequency backgrounds.
+    Hybrid,
+    /// Smooth sharpness-weighted direct blend (lowest noise on high-ISO or creamy bokeh shots).
+    Weighted,
+    /// Depth-Map guided direct frame interpolation (zero pyramid halos, natural optical bokeh).
+    DepthMap,
+}
+
+impl FocusMergeMethod {
+    pub const ALL: [FocusMergeMethod; 4] = [
+        FocusMergeMethod::Pyramid,
+        FocusMergeMethod::Hybrid,
+        FocusMergeMethod::Weighted,
+        FocusMergeMethod::DepthMap,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pyramid => "Laplacian Pyramid (Crisp)",
+            Self::Hybrid => "Hybrid (Detail + Smooth)",
+            Self::Weighted => "Weighted Blend (Low Noise)",
+            Self::DepthMap => "Depth-Map Guided (Natural Bokeh)",
+        }
+    }
+}
+
+/// Configurable parameters for 32-bit scene-linear Focus Stacking.
+#[derive(Debug, Clone)]
+pub struct FocusStackOptions {
+    pub method: FocusMergeMethod,
+    /// Enable sequential neighbor-chained focus-breathing (scale + translation) alignment.
+    pub align_focus_breathing: bool,
+    /// Spatial consistency smoothing passes (`0..=2`) to eliminate noise speckles in flat bokeh.
+    pub consistency: u8,
+    /// Minimum Modified Laplacian sharpness floor (`0.0..=0.05`) below which flat regions blend smoothly.
+    pub contrast_threshold: f32,
+}
+
+impl Default for FocusStackOptions {
+    fn default() -> Self {
+        Self {
+            method: FocusMergeMethod::Pyramid,
+            align_focus_breathing: true,
+            consistency: 1,
+            contrast_threshold: 0.002,
+        }
+    }
+}
+
 /// Result of a multi-frame 32-bit scene-linear Focus Stack merge.
 #[derive(Debug, Clone)]
 pub struct FocusStackResult {
@@ -19,6 +74,8 @@ pub struct FocusStackResult {
     pub depth_map: Vec<u8>,
     /// Measured alignment transforms `(scale, dx_px, dy_px)` applied to each input frame relative to reference.
     pub alignments: Vec<(f32, f32, f32)>,
+    /// Per-frame alignment correlation confidence in `0.0..=1.0` (`1.0` for reference frame).
+    pub confidences: Vec<f32>,
 }
 
 /// Computes a fast luminance buffer (downsampled by `stride`) for coarse-to-fine focus-breathing alignment.
@@ -334,108 +391,128 @@ fn upsample_rgba(src: &[[f32; 3]], sw: usize, sh: usize, dw: usize, dh: usize) -
     dst
 }
 
-/// Aligns (focus-breathing + translation) and merges a stack of 32-bit scene-linear frames
-/// shot at different focus distances into a single front-to-back sharp 32-bit `LinearImage`
-/// using a halo-free 6-level Multi-Band Laplacian Pyramid Focus Fusion.
-pub fn merge_focus_stack_linear(
-    frames: &[LinearImage],
-    mut on_progress: impl FnMut(f32, &str),
-) -> Result<FocusStackResult> {
-    ensure!(!frames.is_empty(), "Focus stack requires at least 1 frame");
-    let w = frames[0].width as usize;
-    let h = frames[0].height as usize;
-    ensure!(w >= 8 && h >= 8, "Focus stack frames too small");
-    for f in frames {
-        ensure!(
-            f.width as usize == w && f.height as usize == h,
-            "All focus stack frames must share identical dimensions ({w}x{h})"
-        );
-    }
-
-    if frames.len() == 1 {
-        return Ok(FocusStackResult {
-            image: frames[0].clone(),
-            depth_map: vec![0u8; w * h],
-            alignments: vec![(1.0, 0.0, 0.0)],
-        });
-    }
-
-    let n_frames = frames.len();
-    let ref_idx = n_frames / 2;
-    let ref_lum = luminance_buffer(&frames[ref_idx]);
-
-    // 1. Align every frame to the middle reference frame (compensates for focus breathing & tripod shift)
-    let mut aligned: Vec<LinearImage> = Vec::with_capacity(n_frames);
-    let mut alignments: Vec<(f32, f32, f32)> = Vec::with_capacity(n_frames);
-    for (i, frame) in frames.iter().enumerate() {
-        on_progress(
-            0.05 + 0.30 * (i as f32 / n_frames as f32),
-            &format!("Aligning focus-breathing frame {}/{n_frames}...", i + 1),
-        );
-        if i == ref_idx {
-            aligned.push(frame.clone());
-            alignments.push((1.0, 0.0, 0.0));
-        } else {
-            let src_lum = luminance_buffer(frame);
-            let (sc, dx, dy) = estimate_focus_breathing_transform(&ref_lum, &src_lum, w, h);
-            aligned.push(warp_focus_frame(frame, sc, dx, dy));
-            alignments.push((sc, dx, dy));
+/// Normalized cross-correlation (`0.0..=1.0`) between two aligned luminance buffers (strided for speed).
+fn compute_alignment_confidence(a: &[f32], b: &[f32], w: usize, h: usize) -> f32 {
+    let stride = ((w.min(h) / 160).max(1)) as usize;
+    let margin_x = (w / 10).max(2);
+    let margin_y = (h / 10).max(2);
+    let mut sa = 0.0_f64;
+    let mut sb = 0.0_f64;
+    let mut n = 0usize;
+    let mut y = margin_y;
+    while y + margin_y < h {
+        let mut x = margin_x;
+        while x + margin_x < w {
+            let idx = y * w + x;
+            sa += a[idx] as f64;
+            sb += b[idx] as f64;
+            n += 1;
+            x += stride;
         }
+        y += stride;
     }
+    if n < 16 {
+        return 1.0;
+    }
+    let ma = sa / n as f64;
+    let mb = sb / n as f64;
+    let mut num = 0.0_f64;
+    let mut da = 0.0_f64;
+    let mut db = 0.0_f64;
+    let mut y = margin_y;
+    while y + margin_y < h {
+        let mut x = margin_x;
+        while x + margin_x < w {
+            let idx = y * w + x;
+            let va = a[idx] as f64 - ma;
+            let vb = b[idx] as f64 - mb;
+            num += va * vb;
+            da += va * va;
+            db += vb * vb;
+            x += stride;
+        }
+        y += stride;
+    }
+    let denom = (da * db).sqrt();
+    if denom < 1e-12 {
+        return 1.0;
+    }
+    (num / denom).clamp(0.0, 1.0) as f32
+}
 
-    // 2. Compute Modified Laplacian sharpness maps & crisp winner-take-all + softmax focus weights
-    on_progress(0.40, "Computing Modified Laplacian sharpness energy maps...");
-    let sharp_maps: Vec<Vec<f32>> = aligned
-        .par_iter()
-        .map(compute_focus_sharpness_map)
-        .collect();
-
-    let n_px = w * h;
-    let mut depth_map = vec![0u8; n_px];
-    let mut weights: Vec<Vec<f32>> = vec![vec![0.0_f32; n_px]; n_frames];
-
-    // Winner-dominated soft sharpness weights (sharpness^4 kills out-of-focus bleed cleanly)
-    let winners_and_ws: Vec<(u8, Vec<f32>)> = (0..n_px)
-        .into_par_iter()
-        .map(|idx| {
-            let mut best_i = 0usize;
-            let mut best_s = -1.0_f32;
-            for k in 0..n_frames {
-                let s = sharp_maps[k][idx];
-                if s > best_s {
-                    best_s = s;
-                    best_i = k;
+/// 5-tap separable Gaussian blur for scalar maps (depth maps / smooth weights).
+fn blur_scalar_5tap(src: &[f32], w: usize, h: usize, passes: usize) -> Vec<f32> {
+    let k = [0.1_f32, 0.22, 0.36, 0.22, 0.1];
+    let mut cur = src.to_vec();
+    let mut tmp = vec![0.0_f32; w * h];
+    for _ in 0..passes {
+        tmp.par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let base = y * w;
+                for x in 0..w {
+                    let mut s = 0.0_f32;
+                    for (ki, &kw) in k.iter().enumerate() {
+                        let sx = (x as isize + ki as isize - 2).clamp(0, w as isize - 1) as usize;
+                        s += cur[base + sx] * kw;
+                    }
+                    row[x] = s;
                 }
-            }
-            let norm = best_s.max(1e-6);
-            let mut ws = vec![0.0_f32; n_frames];
-            let mut sum = 0.0_f32;
-            for k in 0..n_frames {
-                let r = (sharp_maps[k][idx] / norm).clamp(0.0, 1.0);
-                // High exponent keeps sharp frame dominant while allowing smooth pyramid seams
-                let wt = r.powi(6);
-                ws[k] = wt;
-                sum += wt;
-            }
-            let inv = 1.0 / sum.max(1e-6);
-            for wt in &mut ws {
-                *wt *= inv;
-            }
-            (best_i.min(255) as u8, ws)
-        })
-        .collect();
-
-    for (idx, (win, ws)) in winners_and_ws.into_iter().enumerate() {
-        depth_map[idx] = win;
-        for k in 0..n_frames {
-            weights[k][idx] = ws[k];
-        }
+            });
+        cur.par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, row)| {
+                for x in 0..w {
+                    let mut s = 0.0_f32;
+                    for (ki, &kw) in k.iter().enumerate() {
+                        let sy = (y as isize + ki as isize - 2).clamp(0, h as isize - 1) as usize;
+                        s += tmp[sy * w + x] * kw;
+                    }
+                    row[x] = s;
+                }
+            });
     }
+    cur
+}
 
-    // 3. Multi-Band 6-Level Laplacian Pyramid Fusion (halo-free across focus depth transitions!)
+/// 3x3 median filter on discrete `depth_map` to remove isolated noise speckles in smooth bokeh.
+fn median_filter_depth_map(src: &[u8], w: usize, h: usize, passes: u8) -> Vec<u8> {
+    let mut cur = src.to_vec();
+    let mut next = vec![0u8; w * h];
+    for _ in 0..passes {
+        next.par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, row)| {
+                for x in 0..w {
+                    let mut vals = [0u8; 9];
+                    let mut k = 0;
+                    for dy in -1isize..=1 {
+                        let ny = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                        for dx in -1isize..=1 {
+                            let nx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                            vals[k] = cur[ny * w + nx];
+                            k += 1;
+                        }
+                    }
+                    vals.sort_unstable();
+                    row[x] = vals[4];
+                }
+            });
+        std::mem::swap(&mut cur, &mut next);
+    }
+    cur
+}
+
+/// Runs 6-level Multi-Band Laplacian Pyramid fusion with anti-ringing envelope clamp.
+fn fuse_laplacian_pyramid(
+    aligned: &[LinearImage],
+    weights: &[Vec<f32>],
+    w: usize,
+    h: usize,
+    on_progress: &mut impl FnMut(f32, &str),
+) -> Vec<[f32; 4]> {
+    let n_frames = aligned.len();
     let num_levels = 6usize.min((w.min(h) as f32).log2().floor() as usize).max(2);
-    on_progress(0.58, "Blending 6-level Laplacian focus pyramid...");
-
     let mut level_dims: Vec<(usize, usize)> = Vec::with_capacity(num_levels);
     let (mut cw, mut ch) = (w, h);
     for _ in 0..num_levels {
@@ -454,7 +531,6 @@ pub fn merge_focus_stack_linear(
             0.60 + 0.30 * (k as f32 / n_frames as f32),
             &format!("Fusing focus pyramid band {}/{n_frames}...", k + 1),
         );
-        // Build Gaussian pyramid of image k & weight map k
         let mut g_img: Vec<Vec<[f32; 3]>> = Vec::with_capacity(num_levels);
         let mut g_wt: Vec<Vec<f32>> = Vec::with_capacity(num_levels);
 
@@ -475,7 +551,6 @@ pub fn merge_focus_stack_linear(
             g_wt.push(next_wt);
         }
 
-        // Accumulate weighted Laplacian bands into acc_pyr
         for lvl in 0..(num_levels - 1) {
             let (lw, lh) = level_dims[lvl];
             let (nw, nh) = level_dims[lvl + 1];
@@ -492,7 +567,6 @@ pub fn merge_focus_stack_linear(
                     dst[2] += (curr[i][2] - up[i][2]) * w_i;
                 });
         }
-        // Coarsest residual band
         let top = num_levels - 1;
         let curr = &g_img[top];
         let wt = &g_wt[top];
@@ -507,7 +581,6 @@ pub fn merge_focus_stack_linear(
             });
     }
 
-    // 4. Collapse blended Laplacian pyramid from coarsest -> finest
     on_progress(0.94, "Reconstructing 32-bit focus-stacked image...");
     let mut recon = acc_pyr[num_levels - 1].clone();
     for lvl in (0..(num_levels - 1)).rev() {
@@ -522,14 +595,13 @@ pub fn merge_focus_stack_linear(
             .collect();
     }
 
-    // Envelope anti-ringing guard: clamp each pixel cleanly within the min/max envelope of aligned frames
-    let pixels: Vec<[f32; 4]> = recon
+    recon
         .par_iter()
         .enumerate()
         .map(|(i, p)| {
             let mut mn = [f32::INFINITY; 3];
             let mut mx = [0.0_f32; 3];
-            for f in &aligned {
+            for f in aligned {
                 let fp = f.pixels[i];
                 for c in 0..3 {
                     mn[c] = mn[c].min(fp[c]);
@@ -543,7 +615,244 @@ pub fn merge_focus_stack_linear(
                 1.0,
             ]
         })
+        .collect()
+}
+
+/// Smooth Gaussian-weighted direct focus blend (lowest noise on high-ISO / creamy bokeh).
+fn fuse_weighted_direct(aligned: &[LinearImage], weights: &[Vec<f32>], w: usize, h: usize) -> Vec<[f32; 4]> {
+    let n_frames = aligned.len();
+    let smooth_ws: Vec<Vec<f32>> = weights
+        .par_iter()
+        .map(|wm| blur_scalar_5tap(wm, w, h, 2))
         .collect();
+    let n_px = w * h;
+    (0..n_px)
+        .into_par_iter()
+        .map(|i| {
+            let mut acc = [0.0_f32; 3];
+            let mut wsum = 0.0_f32;
+            for k in 0..n_frames {
+                let wk = smooth_ws[k][i];
+                let p = aligned[k].pixels[i];
+                acc[0] += p[0] * wk;
+                acc[1] += p[1] * wk;
+                acc[2] += p[2] * wk;
+                wsum += wk;
+            }
+            let inv = 1.0 / wsum.max(1e-6);
+            [acc[0] * inv, acc[1] * inv, acc[2] * inv, 1.0]
+        })
+        .collect()
+}
+
+/// Depth-Map guided direct frame interpolation (preserves natural optical bokeh with zero pyramid color shift).
+fn fuse_depthmap_guided(aligned: &[LinearImage], depth_map: &[u8], w: usize, h: usize) -> Vec<[f32; 4]> {
+    let n_frames = aligned.len();
+    let z_f32: Vec<f32> = depth_map.iter().map(|&d| d as f32).collect();
+    let z_smooth = blur_scalar_5tap(&z_f32, w, h, 3);
+    let max_idx = (n_frames - 1) as f32;
+    let n_px = w * h;
+    (0..n_px)
+        .into_par_iter()
+        .map(|i| {
+            let z = z_smooth[i].clamp(0.0, max_idx);
+            let lo = z.floor() as usize;
+            let hi = (lo + 1).min(n_frames - 1);
+            let t = z - lo as f32;
+            let a = aligned[lo].pixels[i];
+            let b = aligned[hi].pixels[i];
+            [
+                a[0] * (1.0 - t) + b[0] * t,
+                a[1] * (1.0 - t) + b[1] * t,
+                a[2] * (1.0 - t) + b[2] * t,
+                1.0,
+            ]
+        })
+        .collect()
+}
+
+/// Aligns (focus-breathing + translation) and merges a stack of 32-bit scene-linear frames
+/// using default `FocusStackOptions` (`Pyramid` mode, neighbor-chained focus-breathing alignment).
+pub fn merge_focus_stack_linear(
+    frames: &[LinearImage],
+    on_progress: impl FnMut(f32, &str),
+) -> Result<FocusStackResult> {
+    merge_focus_stack_with_options(frames, &FocusStackOptions::default(), on_progress)
+}
+
+/// Aligns (sequential neighbor-chained focus-breathing + translation) and merges a stack of
+/// 32-bit scene-linear frames with full `FocusStackOptions` (`Pyramid`, `Hybrid`, `Weighted`, `DepthMap`).
+pub fn merge_focus_stack_with_options(
+    frames: &[LinearImage],
+    opts: &FocusStackOptions,
+    mut on_progress: impl FnMut(f32, &str),
+) -> Result<FocusStackResult> {
+    ensure!(!frames.is_empty(), "Focus stack requires at least 1 frame");
+    let w = frames[0].width as usize;
+    let h = frames[0].height as usize;
+    ensure!(w >= 8 && h >= 8, "Focus stack frames too small");
+    for f in frames {
+        ensure!(
+            f.width as usize == w && f.height as usize == h,
+            "All focus stack frames must share identical dimensions ({w}x{h})"
+        );
+    }
+
+    if frames.len() == 1 {
+        return Ok(FocusStackResult {
+            image: frames[0].clone(),
+            depth_map: vec![0u8; w * h],
+            alignments: vec![(1.0, 0.0, 0.0)],
+            confidences: vec![1.0],
+        });
+    }
+
+    let n_frames = frames.len();
+    let ref_idx = n_frames / 2;
+
+    // 1. Sequential neighbor-chained focus-breathing alignment outward from middle reference frame
+    let mut aligned: Vec<LinearImage> = vec![frames[ref_idx].clone(); n_frames];
+    let mut alignments: Vec<(f32, f32, f32)> = vec![(1.0, 0.0, 0.0); n_frames];
+    let mut confidences: Vec<f32> = vec![1.0; n_frames];
+
+    if opts.align_focus_breathing {
+        let lums: Vec<Vec<f32>> = frames.par_iter().map(luminance_buffer).collect();
+        let mut aligned_lums: Vec<Vec<f32>> = vec![Vec::new(); n_frames];
+        aligned_lums[ref_idx] = lums[ref_idx].clone();
+
+        // Chain downward: ref_idx - 1 -> 0
+        for step in 1..=ref_idx {
+            let i = ref_idx - step;
+            let prev = i + 1;
+            on_progress(
+                0.05 + 0.30 * (step as f32 / n_frames as f32),
+                &format!("Aligning focus-breathing frame {}/{n_frames}...", i + 1),
+            );
+            let (sc_step, dx_step, dy_step) =
+                estimate_focus_breathing_transform(&aligned_lums[prev], &lums[i], w, h);
+            let warped = warp_focus_frame(&frames[i], sc_step, dx_step, dy_step);
+            let w_lum = luminance_buffer(&warped);
+            let conf = compute_alignment_confidence(&aligned_lums[prev], &w_lum, w, h);
+            aligned[i] = warped;
+            aligned_lums[i] = w_lum;
+            alignments[i] = (sc_step, dx_step, dy_step);
+            confidences[i] = conf;
+        }
+
+        // Chain upward: ref_idx + 1 -> n_frames - 1
+        for i in (ref_idx + 1)..n_frames {
+            let prev = i - 1;
+            on_progress(
+                0.05 + 0.30 * (i as f32 / n_frames as f32),
+                &format!("Aligning focus-breathing frame {}/{n_frames}...", i + 1),
+            );
+            let (sc_step, dx_step, dy_step) =
+                estimate_focus_breathing_transform(&aligned_lums[prev], &lums[i], w, h);
+            let warped = warp_focus_frame(&frames[i], sc_step, dx_step, dy_step);
+            let w_lum = luminance_buffer(&warped);
+            let conf = compute_alignment_confidence(&aligned_lums[prev], &w_lum, w, h);
+            aligned[i] = warped;
+            aligned_lums[i] = w_lum;
+            alignments[i] = (sc_step, dx_step, dy_step);
+            confidences[i] = conf;
+        }
+    } else {
+        for i in 0..n_frames {
+            aligned[i] = frames[i].clone();
+        }
+    }
+
+    // 2. Compute Modified Laplacian sharpness maps & crisp winner-take-all + softmax focus weights
+    on_progress(0.40, "Computing Modified Laplacian sharpness energy maps...");
+    let sharp_maps: Vec<Vec<f32>> = aligned
+        .par_iter()
+        .map(compute_focus_sharpness_map)
+        .collect();
+
+    let n_px = w * h;
+    let mut depth_map = vec![0u8; n_px];
+    let mut weights: Vec<Vec<f32>> = vec![vec![0.0_f32; n_px]; n_frames];
+    let contrast_floor = opts.contrast_threshold.max(0.0);
+
+    let winners_and_ws: Vec<(u8, Vec<f32>)> = (0..n_px)
+        .into_par_iter()
+        .map(|idx| {
+            let mut best_i = 0usize;
+            let mut best_s = -1.0_f32;
+            for k in 0..n_frames {
+                let s = sharp_maps[k][idx];
+                if s > best_s {
+                    best_s = s;
+                    best_i = k;
+                }
+            }
+            let mut ws = vec![0.0_f32; n_frames];
+            if best_s < contrast_floor {
+                // Flat bokeh / smooth background below noise floor: blend smoothly to suppress grain
+                let inv_n = 1.0 / n_frames as f32;
+                ws.fill(inv_n);
+            } else {
+                let norm = best_s.max(1e-6);
+                let mut sum = 0.0_f32;
+                for k in 0..n_frames {
+                    let r = (sharp_maps[k][idx] / norm).clamp(0.0, 1.0);
+                    let wt = r.powi(6);
+                    ws[k] = wt;
+                    sum += wt;
+                }
+                let inv = 1.0 / sum.max(1e-6);
+                for wt in &mut ws {
+                    *wt *= inv;
+                }
+            }
+            (best_i.min(255) as u8, ws)
+        })
+        .collect();
+
+    for (idx, (win, ws)) in winners_and_ws.into_iter().enumerate() {
+        depth_map[idx] = win;
+        for k in 0..n_frames {
+            weights[k][idx] = ws[k];
+        }
+    }
+
+    // Optional spatial consistency median filter on depth map (kills bokeh noise speckles)
+    if opts.consistency > 0 {
+        depth_map = median_filter_depth_map(&depth_map, w, h, opts.consistency.min(2));
+    }
+
+    // 3. Fuse according to selected FocusMergeMethod
+    let pixels = match opts.method {
+        FocusMergeMethod::Pyramid => {
+            on_progress(0.58, "Blending 6-level Laplacian focus pyramid...");
+            fuse_laplacian_pyramid(&aligned, &weights, w, h, &mut on_progress)
+        }
+        FocusMergeMethod::Weighted => {
+            on_progress(0.70, "Computing smooth sharpness-weighted focus blend...");
+            fuse_weighted_direct(&aligned, &weights, w, h)
+        }
+        FocusMergeMethod::DepthMap => {
+            on_progress(0.70, "Compositing Depth-Map guided focus stack...");
+            fuse_depthmap_guided(&aligned, &depth_map, w, h)
+        }
+        FocusMergeMethod::Hybrid => {
+            on_progress(0.55, "Running Hybrid fusion (Pyramid detail + Weighted smooth)...");
+            let pyr = fuse_laplacian_pyramid(&aligned, &weights, w, h, &mut on_progress);
+            let smooth = fuse_weighted_direct(&aligned, &weights, w, h);
+            // Blend 65% crisp Pyramid + 35% low-noise Weighted (preserves micro-edges while taming bokeh grain)
+            pyr.par_iter()
+                .zip(smooth.par_iter())
+                .map(|(p, s)| {
+                    [
+                        p[0] * 0.65 + s[0] * 0.35,
+                        p[1] * 0.65 + s[1] * 0.35,
+                        p[2] * 0.65 + s[2] * 0.35,
+                        1.0,
+                    ]
+                })
+                .collect()
+        }
+    };
 
     on_progress(1.0, "Focus Stack complete.");
     Ok(FocusStackResult {
@@ -554,6 +863,7 @@ pub fn merge_focus_stack_linear(
         },
         depth_map,
         alignments,
+        confidences,
     })
 }
 
