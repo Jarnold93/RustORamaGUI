@@ -2,7 +2,9 @@
 
 GPU-accelerated 32-bit scene-linear panorama & HDRI stitching studio written in 100% safe Rust (`wgpu` + `eframe`/`egui`).
 
-Built for VFX HDRIs (16K 32-bit EXR / Radiance HDR) and ultra-high-resolution 360° backplates (up to 30K×15K 16-bit TIFF) directly from camera RAW/DNG or bracketed exposures.
+Built for VFX HDRIs (16K 32-bit EXR / Radiance HDR), ultra-high-resolution 360° backplates (up to 30K×15K 16-bit TIFF), and 32-bit scene-linear **Focus Stacking** directly from camera RAW/DNG/CR3 or bracketed exposures.
+
+> **Watch the Full Feature Showreel (24 fps MP4):** [Rust'o'rama v0.5 Showreel — Panorama, 32-Bit HDRI, VFX 3D Lookdev & Focus Stacking Studio](https://github.com/Jarnold93/RustORamaGUI/releases/download/v0.5.1/rustorama_showreel.mp4)
 
 ![Rust'o'rama Studio GUI — 6×10MP Panorama Stitch with Cyan Min-Cut Seams & GPU Tonemapping](docs/images/studio_gui.png)
 
@@ -30,10 +32,10 @@ Built for VFX HDRIs (16K 32-bit EXR / Radiance HDR) and ultra-high-resolution 36
   - **Live HDR Pixel Inspector** (Linear RGB + EV stops) & GPU **False-Color EV / Clipping Zebra** overlays
   - **Guided Generative Fill** (5-level coarse-to-fine Pyramid PatchMatch + boundary illumination diffusion, 360° wrap-around, Red sample / Green fill brushes & marquees)
   - **60 FPS Clone Stamp Retouch** (partial GPU texture upload, 360° wrap-around) & **Interactive Manual Crop** — all persisted in `.rustorama` project files and automatically replayed onto 16K/30K exports
-  - **Focus Stacking (Depth-of-Field Fusion):** Aligns focus-bracketed shots with 3-level coarse-to-fine focus-breathing magnification & translation compensation, fuses front-to-back sharp detail via halo-free 6-level Laplacian pyramid blending in 32-bit linear float (standalone 1-click stack or Focus-Stacked Panorama bracket mode), and includes a color-coded **Focus Depth Map** (`Near Cyan → Mid Gold → Far Magenta`)
-  - **Photographic RAW Sensor Denoise** (Generalized Anscombe VST + luminance-guided bilateral chroma/luma with A/B split inspector)
-  - **Nadir / Zenith Rectilinear Tripod Patcher**, **Horizon Y/P/R Straightener**, **Manual Tie-Point Editor**, and **Batch Folder Queue**
-  - **Simple | VFX Workspace Toggle & Dedicated `VFX` Tab:** Keeps the default Simple UI clean and uncluttered, while flipping to **VFX Mode** unlocks the **`VFX` Tab** with an interactive **3D PBR Model Viewer** (load textured `.OBJ` / `.GLB` models, orbit & spin your 32-bit HDRI live, switch **Textured / 18% Matte Gray / Chrome Mirror**, and scrub **Roughness / Metalness**), **Macbeth 24-Patch ColorChecker 3×3 CCM Calibration**, **Live 3-Ball Lookdev Popout**, **Clipped Sun-Disk Reconstruction & Auto Sun Centering**, **Virtual Cinema Camera Backplate Extraction** (Full Frame / ARRI Alexa 35 / RED V-Raptor), **Compact 16-bit Half-Float EXR**, and **USD (`.usda`) / Blender (`.py`) DomeLight Rig Export**
+  - **Dedicated `Simple | VFX | Focus` 3-Way Workspace Toggle:**
+    - **`Simple` Mode:** Clean, uncluttered panorama & HDRI stitching studio (`Ingest | Align | Blend | Render`).
+    - **`VFX` Mode:** Unlocks the **`VFX` Tab** with an interactive **3D PBR Model Viewer** (load textured `.OBJ` / `.GLB` models, orbit & spin your 32-bit HDRI live, switch **Textured / 18% Matte Gray / Chrome Mirror**, and scrub **Roughness / Metalness**), **Macbeth 24-Patch ColorChecker 3×3 CCM Calibration**, **Live 3-Ball Lookdev Popout**, **Clipped Sun-Disk Reconstruction & Auto Sun Centering**, **Virtual Cinema Camera Backplate Extraction** (Full Frame / ARRI Alexa 35 / RED V-Raptor), **Compact 16-bit Half-Float EXR**, and **USD (`.usda`) / Blender (`.py`) DomeLight Rig Export**.
+    - **`Focus` Mode (Focus Stacking Studio):** Dedicated Depth-of-Field workspace separate from panorama stitching, featuring sequential neighbor-chained **Focus-Breathing Alignment** with per-frame confidence telemetry, **4 Fusion Engines** (`Laplacian Pyramid`, `Hybrid`, `Weighted`, `Depth-Map Guided`), 3×3 spatial consistency & background noise floor filtering, color-coded **Focus Depth Map** (`Near Cyan → Mid Gold → Far Magenta`), CLI `stitch-cli focus-stack`, and 1-click PNG / 16-bit TIFF / 32-bit EXR export.
 
 ---
 
